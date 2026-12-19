@@ -858,10 +858,21 @@ int run_asr_file(const cli_args &           args,
     } else {
         // --repeat N runs transcribe_run() N times for steady-state
         // perf measurements.
+        // TRANSCRIBE_CLI_RUN_TIMINGS=1 prints every run's timings to stderr
+        // ("run-timings: total encode decode" in ms), for warm-run benchmarks.
+        const char * per_run_env = std::getenv("TRANSCRIBE_CLI_RUN_TIMINGS");
+        const bool   per_run     = per_run_env != nullptr && per_run_env[0] == '1';
         for (int r = 0; r < args.repeat; ++r) {
             run_st = transcribe_run(ctx, pcm.data(), static_cast<int>(pcm.size()), &rp);
             if (run_st != TRANSCRIBE_OK) {
                 break;
+            }
+            if (per_run) {
+                struct transcribe_timings t;
+                transcribe_timings_init(&t);
+                (void) transcribe_get_timings(ctx, &t);
+                std::fprintf(stderr, "run-timings: %.2f %.2f %.2f\n", t.mel_ms + t.encode_ms + t.decode_ms,
+                             t.encode_ms, t.decode_ms);
             }
         }
     }
