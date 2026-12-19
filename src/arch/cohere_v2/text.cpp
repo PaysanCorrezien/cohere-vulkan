@@ -1129,6 +1129,10 @@ void TextProcessor::map_to_ctc_labels(const std::string &    text,
 // Free functions
 // ---------------------------------------------------------------------------
 
+bool is_word_per_piece_language(const std::string & language) {
+    return is_no_space_language(language);
+}
+
 std::string normalize_ctc_text(const std::string & text, bool keep_spaces, const std::string & language) {
     keep_spaces                         = keep_spaces && !is_no_space_language(language);
     const std::vector<uint32_t> nfkc    = nfkc_cps(to_cps(text));

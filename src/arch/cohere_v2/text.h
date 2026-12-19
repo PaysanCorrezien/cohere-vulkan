@@ -120,6 +120,9 @@ class TextProcessor {
 // "auto" or "" (None).
 std::string normalize_ctc_text(const std::string & text, bool keep_spaces, const std::string & language);
 
+// Languages whose words are one piece each in `_map_to_ctc_labels` (zh, ja).
+bool is_word_per_piece_language(const std::string & language);
+
 // `_is_chinese_or_japanese_script(text)`.
 bool is_chinese_or_japanese_script(const std::string & text);
 

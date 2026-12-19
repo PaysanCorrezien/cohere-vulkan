@@ -36,6 +36,7 @@
 #include <cstring>
 #include <fstream>
 #include <functional>
+#include <limits>
 #include <initializer_list>
 #include <memory>
 #include <string>
@@ -867,6 +868,7 @@ transcribe_status encode_piece(CohereV2Session *     s,
 
 struct StreamOut {
     std::vector<int32_t> generated;  // without eos
+    std::vector<float>   probs;      // softmax probability of each generated token
     bool                 eos       = false;
     bool                 truncated = false;
 };
@@ -955,6 +957,7 @@ transcribe_status decode_streams(CohereV2Session *                    s,
 
     // ---- prefill (step 0) ----
     std::vector<int32_t> next(B, 0);
+    std::vector<float>   next_p(B, 0.0f);
     {
         DecodeOptions opt;
         opt.n_tok         = P;
@@ -981,8 +984,11 @@ transcribe_status decode_streams(CohereV2Session *                    s,
         }
         std::vector<int32_t> am(static_cast<size_t>(P) * B);
         ggml_backend_tensor_get(dg.argmax, am.data(), 0, am.size() * sizeof(int32_t));
+        std::vector<float> pr(am.size());
+        ggml_backend_tensor_get(dg.prob, pr.data(), 0, pr.size() * sizeof(float));
         for (int b = 0; b < B; ++b) {
             next[b]           = am[static_cast<size_t>(b) * P + (P - 1)];
+            next_p[b]         = pr[static_cast<size_t>(b) * P + (P - 1)];
             streams[b].n_past = P;
         }
     }
@@ -994,6 +1000,7 @@ transcribe_status decode_streams(CohereV2Session *                    s,
             outs[b].eos = true;
         } else {
             outs[b].generated.push_back(next[b]);
+            outs[b].probs.push_back(next_p[b]);
             if (P + 1 >= req.cap) {
                 outs[b].truncated = true;  // the sequence is full without eos
             } else {
@@ -1127,11 +1134,13 @@ transcribe_status decode_streams(CohereV2Session *                    s,
         // Once a stream stops, the later unrolled steps ran with a stream set
         // the serial loop would not have used: drop them and recompute.
         std::vector<int32_t> am(static_cast<size_t>(nb));
+        std::vector<float>   ap(static_cast<size_t>(nb));
         for (size_t j = 0; j < dg.step_argmax.size(); ++j) {
             if (j > 0) {
                 ++step;
             }
             ggml_backend_tensor_get(dg.step_argmax[j], am.data(), 0, am.size() * sizeof(int32_t));
+            ggml_backend_tensor_get(dg.step_prob[j], ap.data(), 0, ap.size() * sizeof(float));
             std::vector<int> still;
             for (int i = 0; i < nb; ++i) {
                 const int b = active[i];
@@ -1142,6 +1151,7 @@ transcribe_status decode_streams(CohereV2Session *                    s,
                     continue;
                 }
                 outs[b].generated.push_back(am[i]);
+                outs[b].probs.push_back(ap[i]);
                 if (cur_len >= req.cap) {
                     outs[b].truncated = true;
                     continue;
@@ -1191,6 +1201,8 @@ transcribe_status decode_streams(CohereV2Session *                    s,
 // One decoded piece of audio (the whole input, or one long-form chunk).
 struct PieceResult {
     std::string              text;   // stripped
+    std::vector<int32_t>     tokens;  // generated ids (no eos)
+    std::vector<float>       probs;   // their softmax probabilities
     std::vector<AlignedWord> words;  // frames relative to the piece
     std::string              align_error;
     int                      n_mel_valid = 0;
@@ -1216,6 +1228,64 @@ void align_piece(CohereV2Model * m, const RunConfig & rc, const Encoded & e, boo
         const long long    n = static_cast<long long>(lab.size());
         transcribe::debug::dump_host_f32("ctc.align.labels", lab.data(), n, &n, 1, kTag);
         transcribe::debug::dump_host_f32("ctc.align.scores", ao.frame_scores.data(), n, &n, 1, kTag);
+    }
+}
+
+// Appends a piece's generated tokens (specials skipped) with their
+// probabilities. Tokens are grouped into words the way map_to_ctc_labels
+// groups the re-tokenized transcript (a new word at each leading U+2581, or
+// one per piece for zh / ja); when the group count matches the piece's
+// aligned words, each token gets its word and each word its token span, and
+// the token takes its word's times (the segment's otherwise).
+template <typename Result>
+void append_piece_tokens(CohereV2Model *     m,
+                         const PieceResult & p,
+                         int                 seg_index,
+                         int                 first_word,
+                         int                 n_words,
+                         int64_t             seg_t0,
+                         int64_t             seg_t1,
+                         bool                no_space,
+                         Result &            out) {
+    static const char kWordStart[] = "\xE2\x96\x81";
+    std::vector<int> group;
+    int              n_groups = 0;
+    for (size_t i = 0; i < p.tokens.size(); ++i) {
+        const int32_t id = p.tokens[i];
+        if (m->text.is_special(id)) {
+            group.push_back(-2);
+            continue;
+        }
+        const bool starts = m->text.token(id).compare(0, 3, kWordStart) == 0;
+        if (n_groups == 0 || starts || no_space) {
+            ++n_groups;
+        }
+        group.push_back(n_groups - 1);
+    }
+    const bool mapped = n_words > 0 && n_groups == n_words;
+    for (size_t i = 0; i < p.tokens.size(); ++i) {
+        if (group[i] == -2) {
+            continue;
+        }
+        transcribe_session::TokenEntry te{};
+        te.id         = p.tokens[i];
+        te.text       = m->text.tokens_to_string(&p.tokens[i], 1);
+        te.p          = i < p.probs.size() ? p.probs[i] : std::numeric_limits<float>::quiet_NaN();
+        te.seg_index  = seg_index;
+        te.word_index = mapped ? first_word + group[i] : -1;
+        te.t0_ms      = seg_t0;
+        te.t1_ms      = seg_t1;
+        const int ti  = static_cast<int>(out.tokens.size());
+        if (mapped) {
+            auto & w = out.words[static_cast<size_t>(te.word_index)];
+            te.t0_ms = w.t0_ms;
+            te.t1_ms = w.t1_ms;
+            if (w.n_tokens == 0) {
+                w.first_token = ti;
+            }
+            w.n_tokens += 1;
+        }
+        out.tokens.push_back(std::move(te));
     }
 }
 
@@ -1247,6 +1317,7 @@ void assemble_result(CohereV2Model * m, const RunConfig & rc, const std::vector<
         }
         full += texts[i];
     }
+    const bool no_space_words = is_word_per_piece_language(rc.language);
     out.full_text   = full;
     out.raw_text    = full;
     out.result_kind = rc.ts_kind;
@@ -1285,6 +1356,8 @@ void assemble_result(CohereV2Model * m, const RunConfig & rc, const std::vector<
                 }
             }
             seg.n_words = static_cast<int>(out.words.size()) - seg.first_word;
+            append_piece_tokens(m, p, static_cast<int>(out.segments.size()), seg.first_word, seg.n_words, seg.t0_ms,
+                                seg.t1_ms, no_space_words, out);
             out.segments.push_back(std::move(seg));
         }
         offset_frames += p.n_mel_valid;
@@ -1391,6 +1464,8 @@ transcribe_status transcribe_one(CohereV2Session * s,
         st           = decode_streams(s, m, { &enc }, dr, outs);
         if (!outs.empty()) {
             pr.text      = m->text.decode(outs[0].generated.data(), outs[0].generated.size());
+            pr.tokens    = outs[0].generated;
+            pr.probs     = outs[0].probs;
             pr.truncated = outs[0].truncated;
         }
         if (st == TRANSCRIBE_OK && rc.want_words()) {
@@ -1573,6 +1648,8 @@ transcribe_status run_batch(transcribe_session *          session,
             PieceResult pr;
             pr.n_mel_valid = encs[b].n_mel_valid;
             pr.text        = m->text.decode(outs[i].generated.data(), outs[i].generated.size());
+            pr.tokens      = outs[i].generated;
+            pr.probs       = outs[i].probs;
             pr.truncated   = outs[i].truncated;
             if (st == TRANSCRIBE_OK && rc.want_words()) {
                 align_piece(m, rc, encs[b], false, pr);

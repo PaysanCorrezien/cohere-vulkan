@@ -364,6 +364,20 @@ DecodeGraph build_decode_graph(ggml_context *                 ctx,
         ggml_set_output(dg.argmax);
         dg.step_argmax.push_back(dg.argmax);
         ggml_build_forward_expand(dg.graph, dg.argmax);
+        // Probability of the greedy token: softmax over the vocabulary,
+        // gathered at the argmax. Read-only on the logits, so the greedy
+        // tokens are unchanged.
+        {
+            const int64_t V   = dg.logits->ne[0];
+            const int64_t NR  = dg.logits->ne[1];
+            ggml_tensor * sm  = ggml_soft_max(ctx, dg.logits);
+            ggml_tensor * sel = ggml_get_rows(ctx, ggml_reshape_3d(ctx, sm, 1, V, NR),
+                                              ggml_reshape_2d(ctx, dg.argmax, 1, NR));
+            dg.prob           = ggml_reshape_1d(ctx, sel, NR);
+            ggml_set_output(dg.prob);
+            dg.step_prob.push_back(dg.prob);
+            ggml_build_forward_expand(dg.graph, dg.prob);
+        }
         // The next unrolled step embeds this step's greedy tokens.
         ids = dg.argmax;
     }

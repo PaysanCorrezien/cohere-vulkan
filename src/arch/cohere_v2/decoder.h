@@ -92,6 +92,7 @@ struct DecodeGraph {
     ggml_tensor * causal_mask = nullptr;  // [n_past + n_tok, n_tok] when n_tok > 1
     ggml_tensor * logits      = nullptr;  // [vocab, n_tok * B]
     ggml_tensor * argmax      = nullptr;  // [n_tok * B] i32
+    ggml_tensor * prob        = nullptr;  // [n_tok * B] f32: softmax probability of argmax
 
     // static_kv graphs: the RoPE positions (i32 [B * unroll]) and, per step
     // and stream (index step * B + stream), the K row index (i64 [1]), the V
@@ -101,6 +102,8 @@ struct DecodeGraph {
     std::vector<ggml_tensor *> k_idx, v_idx, kv_mask;
     // Every step's argmax ([B] i32 each; the last one is `argmax`).
     std::vector<ggml_tensor *> step_argmax;
+    // Every step's chosen-token probability ([B] f32 each), parallel to step_argmax.
+    std::vector<ggml_tensor *> step_prob;
 
     std::vector<std::pair<std::string, ggml_tensor *>> dumps;
 };
