@@ -1119,6 +1119,11 @@ TRANSCRIBE_API transcribe_device_t transcribe_model_device(const struct transcri
  *          load, session inits refuse it (INVALID_ARG). A legacy .bin must be
  *          complete (tensor table checked, bytes not read). Uses former
  *          padding: initialise with transcribe_model_load_params_init.
+ *
+ * adapter_path: optional fine-tuning adapter merged into the weights at load
+ *          (NULL = none). Supported by cohere_v2 for the nano-dora-v1
+ *          safetensors format; other families ignore it.
+ *          Forces no_mmap for the merged load.
  */
 struct transcribe_model_load_params {
     uint64_t                   struct_size;
@@ -1126,6 +1131,7 @@ struct transcribe_model_load_params {
     transcribe_device_t        device;
     bool                       no_mmap;
     bool                       metadata_only;
+    const char *               adapter_path;
 };
 
 TRANSCRIBE_API void transcribe_model_load_params_init(struct transcribe_model_load_params * params);

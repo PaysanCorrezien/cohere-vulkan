@@ -66,6 +66,7 @@ void print_usage(const char * argv0) {
                  "                        (default: auto)\n"
                  "  --device N            exact device index from --list-devices, including 0\n"
                  "                        (default: automatic device selection)\n"
+                 "  --adapter PATH        merge a fine-tuning adapter (cohere_v2 nano-dora-v1)\n"
                  "  --no-mmap             copy the weights into memory instead of memory-mapping\n"
                  "                        the model file (TRANSCRIBE_NO_MMAP=1 does the same)\n"
                  "  --timestamps TYPE     timestamps: auto, none, segment, word, token (default: auto)\n"
@@ -339,6 +340,12 @@ bool parse_args(int argc, char ** argv, cli_args & out) {
             }
         } else if (a == "--no-mmap") {
             out.no_mmap = true;
+        } else if (a == "--adapter") {
+            const char * v = take_value(a.c_str());
+            if (!v) {
+                return false;
+            }
+            out.adapter_path = v;
         } else if (a == "--device") {
             const char * v = take_value(a.c_str());
             if (!v) {
@@ -654,6 +661,7 @@ int run_file(const cli_args & args, std::ofstream * output) {
     mp.backend = args.backend;
     mp.device  = args.device_index >= 0 ? transcribe_device_get(args.device_index) : nullptr;
     mp.no_mmap = args.no_mmap;
+    mp.adapter_path = args.adapter_path.empty() ? nullptr : args.adapter_path.c_str();
     if (args.device_index >= 0 && mp.device == nullptr) {
         std::fprintf(stderr, "error: --device index %d is not available\n", args.device_index);
         return EXIT_FAILURE;

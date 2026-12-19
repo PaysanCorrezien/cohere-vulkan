@@ -276,6 +276,7 @@ int run_asr_batch(const cli_args & args, std::ofstream * output) {
     mp.backend = args.backend;
     mp.device  = args.device_index >= 0 ? transcribe_device_get(args.device_index) : nullptr;
     mp.no_mmap = args.no_mmap;
+    mp.adapter_path = args.adapter_path.empty() ? nullptr : args.adapter_path.c_str();
     if (args.device_index >= 0 && mp.device == nullptr) {
         std::fprintf(stderr, "error: --device index %d is not available\n", args.device_index);
         return EXIT_FAILURE;

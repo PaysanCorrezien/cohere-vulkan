@@ -37,6 +37,7 @@ struct cli_args {
     transcribe_kv_type         kv_type      = TRANSCRIBE_KV_TYPE_AUTO;
     transcribe_backend_request backend      = TRANSCRIBE_BACKEND_AUTO;
     int                        device_index = -1;     // --device N: -1 = auto, >=0 = exact registry device
+    std::string                adapter_path;  // --adapter: fine-tuning adapter merged at load
     bool                       no_mmap      = false;  // --no-mmap: copy weights instead of mapping the file
     transcribe_timestamp_kind  timestamps   = TRANSCRIBE_TIMESTAMPS_AUTO;
 

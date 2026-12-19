@@ -443,6 +443,18 @@ transcribe_status load_weights(Loader & loader, const transcribe_model_load_para
     }
     m->backend         = ggml_backend_name(m->plan.primary);
     m->primary_backend = m->plan.primary;
+    const char * adapter = (params != nullptr) ? params->adapter_path : nullptr;
+    transcribe_model_load_params owned_params{};
+    if (adapter != nullptr && adapter[0] != '\0') {
+        // Merging writes the weights in place: they must live in an owned
+        // buffer, not a read-only file mapping.
+        transcribe_model_load_params_init(&owned_params);
+        if (params != nullptr) {
+            owned_params = *params;
+        }
+        owned_params.no_mmap = true;
+        params               = &owned_params;
+    }
     if (const auto st =
             load_common::load_weights(loader.path(), gguf_data, m->ctx_meta, m->plan, params, kTag, m->weight_storage);
         st != TRANSCRIBE_OK) {
@@ -450,6 +462,11 @@ transcribe_status load_weights(Loader & loader, const transcribe_model_load_para
         return st;
     }
     gguf_free(gguf_data);
+    if (adapter != nullptr && adapter[0] != '\0') {
+        if (const auto st = merge_dora_adapter(m->weights, adapter, loader.path()); st != TRANSCRIBE_OK) {
+            return st;
+        }
+    }
 
     m->quantized_weights = weights_are_quantized(m->weights);
     log_msg(TRANSCRIBE_LOG_LEVEL_INFO, "%s: %s weights: pre-encode depthwise convs %s on the CPU", kTag,

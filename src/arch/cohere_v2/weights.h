@@ -240,4 +240,8 @@ struct Weights {
 
 transcribe_status build_weights(ggml_context * ctx_meta, const HParams & hp, Weights & w);
 
+// Merges a nano-dora-v1 adapter (safetensors) into the loaded encoder
+// projections in place, before the load-time packs (adapter.cpp).
+transcribe_status merge_dora_adapter(Weights & w, const char * path, const std::string & base_path);
+
 }  // namespace transcribe::cohere_v2
