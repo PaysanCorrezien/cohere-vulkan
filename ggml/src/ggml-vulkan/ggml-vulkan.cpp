@@ -5669,7 +5669,9 @@ vk_device ggml_vk_get_device(size_t idx) {
         device->disable_attn_vec = getenv("GGML_VK_DISABLE_ATTN_VEC") != nullptr;
         device->disable_fast_readback = getenv("GGML_VK_DISABLE_FAST_READBACK") != nullptr;
         device->disable_graph_reuse = getenv("GGML_VK_DISABLE_GRAPH_REUSE") != nullptr;
-        device->disable_mmv_rms = getenv("GGML_VK_DISABLE_MMV_RMS") != nullptr;
+        // Opt-in: every workgroup recomputes the norm, measured slower than a
+        // separate RMS_NORM_MUL on Arc 140V.
+        device->disable_mmv_rms = getenv("GGML_VK_ENABLE_MMV_RMS") == nullptr;
         device->disable_mmv_glu = getenv("GGML_VK_DISABLE_MMV_GLU") != nullptr;
         device->disable_stream_k = getenv("GGML_VK_DISABLE_STREAM_K") != nullptr;
         device->force_stream_k = getenv("GGML_VK_FORCE_STREAM_K") != nullptr;
@@ -15874,8 +15876,16 @@ static int32_t find_first_set(uint32_t x) {
 }
 
 static uint64_t ggml_vk_graph_key(const ggml_cgraph * cgraph) {
+    // Two independent hashes folded together, so a collision needs both to
+    // collide: FNV-1a and a multiply-xorshift mix.
     uint64_t h = 1469598103934665603ULL;
-    auto mix = [&](uint64_t v) { h = (h ^ v) * 1099511628211ULL; };
+    uint64_t g = 0x9e3779b97f4a7c15ULL;
+    auto mix = [&](uint64_t v) {
+        h = (h ^ v) * 1099511628211ULL;
+        g ^= v + 0x9e3779b97f4a7c15ULL + (g << 6) + (g >> 2);
+        g *= 0xbf58476d1ce4e5b9ULL;
+        g ^= g >> 31;
+    };
     auto mix_tensor = [&](const ggml_tensor * t) {
         mix((uint64_t) (uintptr_t) t);
         if (!t) {
@@ -15883,6 +15893,8 @@ static uint64_t ggml_vk_graph_key(const ggml_cgraph * cgraph) {
         }
         mix((uint64_t) (uintptr_t) t->data);
         mix((uint64_t) (uintptr_t) t->buffer);
+        mix((uint64_t) (uintptr_t) t->view_src);
+        mix((uint64_t) t->view_offs);
         mix((uint64_t) t->type);
         for (int d = 0; d < GGML_MAX_DIMS; ++d) {
             mix((uint64_t) t->ne[d]);
@@ -15902,7 +15914,8 @@ static uint64_t ggml_vk_graph_key(const ggml_cgraph * cgraph) {
             mix_tensor(n->src[j]);
         }
     }
-    return h == 0 ? 1 : h;
+    const uint64_t k = h ^ (g * 0x94d049bb133111ebULL);
+    return k == 0 ? 1 : k;
 }
 
 // Drops the recorded graph. Waits for submitted work, which may still use it.
@@ -15998,6 +16011,19 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
     ggml_vk_submit_transfer_ctx(ctx);
 
     vk_graph_capture capture;
+    // A buffer destroyed while recording (e.g. a scratch buffer regrown)
+    // would leave the recording pointing at it.
+    const uint64_t record_destroy_count = ctx->device->buffer_destroy_count.load(std::memory_order_acquire);
+    struct capture_guard {
+        ggml_backend_vk_context * ctx;
+        bool active;
+        ~capture_guard() {
+            if (active) {
+                ggml_vk_tl_capture = nullptr;
+                std::swap(ctx->compute_cmd_pool, ctx->graph_reuse_pool);
+            }
+        }
+    } guard { ctx, record };
     if (record) {
         std::swap(ctx->compute_cmd_pool, ctx->graph_reuse_pool);
         ggml_vk_tl_capture = &capture;
@@ -16464,9 +16490,11 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
     ctx->last_total_flops = total_flops;
 
     if (record) {
+        guard.active = false;
         ggml_vk_tl_capture = nullptr;
         std::swap(ctx->compute_cmd_pool, ctx->graph_reuse_pool);
-        if (capture.ok && !capture.cbs.empty() && ctx->compute_ctx.expired()) {
+        if (capture.ok && capture.cbs.size() == 1 && ctx->compute_ctx.expired() &&
+            ctx->device->buffer_destroy_count.load(std::memory_order_acquire) == record_destroy_count) {
             ctx->graph_reuse_cbs = std::move(capture.cbs);
             ctx->graph_reuse_memsets = std::move(capture.memsets);
             ctx->graph_reuse_key = key;
