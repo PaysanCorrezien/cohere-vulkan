@@ -314,7 +314,22 @@ int main(int argc, char ** argv) {
             return 1;
         }
         const std::string name(t->name);
-        const ggml_type   dst_type = resolve_target_type(*preset, name, t->ne[0], arch);
+        ggml_type dst_type = resolve_target_type(*preset, name, t->ne[0], arch);
+        // cohere-vulkan experiment: TRANSCRIBE_QUANT_DEC_TYPE=<ggml type name> re-types the
+        // decoder's quantized matrices ("dec." tensors the preset already quantizes), so the
+        // encoder keeps the preset's type while the bandwidth-bound decoder reads fewer bytes.
+        // TRANSCRIBE_QUANT_DEC_KEEP_EMBED=1 leaves the tied embedding / LM head alone.
+        if (const char * dec_type = std::getenv("TRANSCRIBE_QUANT_DEC_TYPE");
+            dec_type != nullptr && name.rfind("dec.", 0) == 0 && ggml_is_quantized(dst_type) &&
+            !(std::getenv("TRANSCRIBE_QUANT_DEC_KEEP_EMBED") != nullptr && name == "dec.embed.token.weight")) {
+            for (int ti = 0; ti < GGML_TYPE_COUNT; ++ti) {
+                const char * tn = ggml_type_name(static_cast<ggml_type>(ti));
+                if (tn != nullptr && std::strcmp(tn, dec_type) == 0 &&
+                    t->ne[0] % ggml_blck_size(static_cast<ggml_type>(ti)) == 0) {
+                    dst_type = static_cast<ggml_type>(ti);
+                }
+            }
+        }
 
         // ggml_row_size handles both block-quant and dense layouts.
         // For multi-row tensors the total bytes is row_size * (nrows
