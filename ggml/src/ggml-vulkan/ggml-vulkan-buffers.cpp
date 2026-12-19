@@ -723,18 +723,18 @@ void ggml_vk_buffer_read_2d(vk_buffer& src, size_t offset, void * dst, size_t sp
 
     // Small reads on UMA: a few bytes of uncached (write-combined) memory are
     // cheaper to read directly than to stage through a copy submit.
-    const bool small_uma_read = src->device->uma && !src->device->disable_fast_readback &&
+    const bool fast_readback = !src->device->disable_fast_readback && !src->device->async_use_transfer_queue;
+    const bool small_uma_read = src->device->uma && fast_readback &&
                                 (src->memory_property_flags & vk::MemoryPropertyFlagBits::eHostVisible) &&
                                 (src->memory_property_flags & vk::MemoryPropertyFlagBits::eHostCoherent) &&
-                                width * height <= 64 * 1024;
+                                width * height <= 4 * 1024;
     if (ggml_vk_buffer_host_read_direct(src) || small_uma_read) {
         GGML_ASSERT(src->memory_property_flags & vk::MemoryPropertyFlagBits::eHostCoherent);
 
         std::lock_guard<std::recursive_mutex> guard(src->device->mutex);
         // Skip the barrier submit when the last completed submit already ended
         // with a host barrier and nothing was submitted since.
-        if (src->device->disable_fast_readback ||
-            src->device->host_visible_epoch.load() != src->device->submit_epoch.load()) {
+        if (!fast_readback || src->device->host_visible_epoch.load() != src->device->submit_epoch.load()) {
             vk_context subctx = ggml_vk_begin_sync_ctx(src->device, src->device->compute_queue->cmd_pool);
             subctx->s->buffer->buf.pipelineBarrier(
                 vk::PipelineStageFlagBits::eComputeShader | vk::PipelineStageFlagBits::eTransfer,
@@ -744,7 +744,7 @@ void ggml_vk_buffer_read_2d(vk_buffer& src, size_t offset, void * dst, size_t sp
                     vk::AccessFlagBits::eHostRead } },
                 {}, {});
             ggml_vk_submit_sync(src->device, subctx);
-            if (!src->device->disable_fast_readback) {
+            if (fast_readback) {
                 src->device->host_visible_epoch.store(ggml_vk_tl_submit_epoch);
             }
         }

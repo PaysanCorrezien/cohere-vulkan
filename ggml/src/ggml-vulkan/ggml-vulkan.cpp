@@ -341,7 +341,8 @@ static VkDeviceSize ggml_vk_get_max_buffer_range(const ggml_backend_vk_context *
 // A reusable command buffer holding one compute/transfer -> host memory
 // barrier, for UMA devices with host-visible memory. Null when not applicable.
 vk::CommandBuffer ggml_vk_host_barrier_cmd(vk_device & device) {
-    if (!device->uma || device->disable_fast_readback) {
+    // The barrier is on the compute queue only, so not with transfer-queue writes.
+    if (!device->uma || device->disable_fast_readback || device->async_use_transfer_queue) {
         return {};
     }
     std::lock_guard<std::recursive_mutex> guard(device->mutex);
@@ -15947,8 +15948,9 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
     // Replay a recorded graph, or record this one when it repeats.
     bool record = false;
     uint64_t key = 0;
+    // Not with the async transfer queue: a replay would not wait on its semaphore.
     if (!ctx->device->disable_graph_reuse && !vk_perf_logger_enabled && !ctx->device->serialize_submissions &&
-        ctx->compute_ctx.expired()) {
+        !ctx->device->async_use_transfer_queue && ctx->compute_ctx.expired()) {
         key = ggml_vk_graph_key(cgraph);
         const uint64_t destroy_count = ctx->device->buffer_destroy_count.load(std::memory_order_acquire);
         if (!ctx->graph_reuse_cbs.empty() &&
@@ -15959,6 +15961,10 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         }
         if (!ctx->graph_reuse_cbs.empty() && key == ctx->graph_reuse_key) {
             ggml_vk_submit_transfer_ctx(ctx);
+            if (!ctx->graph_reuse_memsets.empty() && ctx->submit_pending) {
+                // the previous graph may still use the memory these clear
+                ggml_vk_synchronize(ctx);
+            }
             for (const auto & mset : ctx->graph_reuse_memsets) {
                 memset(mset.dst, mset.val, mset.n);
             }
