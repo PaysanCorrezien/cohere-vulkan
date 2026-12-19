@@ -1,7 +1,7 @@
 # cohere-vulkan
 
 A fork of [transcribe.cpp](https://github.com/handy-computer/transcribe.cpp) v0.6.0, tuned for
-[Cohere Transcribe 2.0 nano](https://huggingface.co/CohereLabs) on Vulkan GPUs. Upstream licence (MIT) applies.
+[Cohere Transcribe 2.0 nano](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano) on Vulkan GPUs. Upstream licence (MIT) applies.
 
 ## What it adds
 
