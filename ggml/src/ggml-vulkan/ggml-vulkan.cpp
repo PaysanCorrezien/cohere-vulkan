@@ -3251,7 +3251,11 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             return 0;
         };
     } else {
-        device->matmul_tile_selector = [](uint32_t m, uint32_t n, uint32_t /*k*/, uint32_t /*shader_core_count*/,
+        // Intel Xe2: 32x32 tiles stay faster up to n = 64. Measured on an Arc
+        // 140V with an ASR encoder (Cohere Transcribe 2 Nano, 3-5 s of audio =
+        // 38-64 frames): 4 s encode 38 -> 34 ms; longer inputs unchanged.
+        const uint32_t small_n_max = device->architecture == vk_device_architecture::INTEL_XE2 ? 64u : 32u;
+        device->matmul_tile_selector = [small_n_max](uint32_t m, uint32_t n, uint32_t /*k*/, uint32_t /*shader_core_count*/,
                                           const std::vector<vk_matmul_pipeline_pair>& configs) -> uint32_t {
             if (configs.size() <= 1) return 0;
             for (uint32_t i = 0; i < configs.size(); ++i) {
@@ -3259,7 +3263,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             }
             uint32_t last = (uint32_t)configs.size() - 1;
             while (last > 0 && configs[last].narrow_n_max != 0) --last;
-            if (last == 0 || m <= 32 || n <= 32) return 0;
+            if (last == 0 || m <= 32 || n <= small_n_max) return 0;
             if (last == 1) return 1;
             if (m <= 64 || n <= 64) return 1;
             return last;
