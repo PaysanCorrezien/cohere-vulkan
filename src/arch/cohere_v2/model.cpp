@@ -1045,11 +1045,24 @@ transcribe_status decode_streams(CohereV2Session *                    s,
                 }
             }
             dg = sg;
+            static const bool step_prof = std::getenv("TRANSCRIBE_EXP_STEP_PROF") != nullptr;
+            const auto        tp0       = std::chrono::steady_clock::now();
             fill_static_step_inputs(dg, hp, act, toks);
+            const auto tp1 = std::chrono::steady_clock::now();
             if (const ggml_status gs = ggml_backend_sched_graph_compute(s->sched, dg.graph);
                 gs != GGML_STATUS_SUCCESS) {
                 log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: decode step compute failed (%d)", kTag, static_cast<int>(gs));
                 return TRANSCRIBE_ERR_BACKEND;
+            }
+            if (step_prof) {
+                const auto tp2 = std::chrono::steady_clock::now();
+                std::vector<int32_t> probe(static_cast<size_t>(nb));
+                ggml_backend_tensor_get(dg.step_argmax.back(), probe.data(), 0, probe.size() * sizeof(int32_t));
+                const auto tp3 = std::chrono::steady_clock::now();
+                auto us = [](auto a, auto b) { return std::chrono::duration<double, std::micro>(b - a).count(); };
+                std::fprintf(stderr, "step-prof: fill %.0f compute %.0f get %.0f us splits %d nodes %d steps %zu\n",
+                             us(tp0, tp1), us(tp1, tp2), us(tp2, tp3), ggml_backend_sched_get_n_splits(s->sched),
+                             ggml_graph_n_nodes(dg.graph), dg.step_argmax.size());
             }
         } else {
             if (!reserved) {

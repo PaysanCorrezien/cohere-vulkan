@@ -479,3 +479,10 @@ endif()
 if(TRANSCRIBE_INSTALL AND NOT SKBUILD)
     include(cmake/transcribe-install.cmake)
 endif()
+
+# cohere-vulkan fork: GPU dispatch-cost microbenchmark (scripts/cohere-vulkan).
+option(TRANSCRIBE_COHERE_VULKAN_TOOLS "Build cohere-vulkan benchmark tools" OFF)
+if(TRANSCRIBE_COHERE_VULKAN_TOOLS)
+    add_executable(dispatch-cost scripts/cohere-vulkan/dispatch_cost.cpp)
+    target_link_libraries(dispatch-cost PRIVATE ggml)
+endif()
