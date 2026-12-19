@@ -338,6 +338,29 @@ static VkDeviceSize ggml_vk_get_max_buffer_range(const ggml_backend_vk_context *
     return range;
 }
 
+// A reusable command buffer holding one compute/transfer -> host memory
+// barrier, for UMA devices with host-visible memory. Null when not applicable.
+vk::CommandBuffer ggml_vk_host_barrier_cmd(vk_device & device) {
+    if (!device->uma || device->disable_fast_readback) {
+        return {};
+    }
+    std::lock_guard<std::recursive_mutex> guard(device->mutex);
+    if (!device->host_barrier_cmd) {
+        device->host_barrier_pool = device->device.createCommandPool(
+            vk::CommandPoolCreateInfo({}, device->compute_queue->queue_family_index));
+        device->host_barrier_cmd = device->device.allocateCommandBuffers(
+            vk::CommandBufferAllocateInfo(device->host_barrier_pool, vk::CommandBufferLevel::ePrimary, 1))[0];
+        device->host_barrier_cmd.begin(vk::CommandBufferBeginInfo(vk::CommandBufferUsageFlagBits::eSimultaneousUse));
+        device->host_barrier_cmd.pipelineBarrier(
+            vk::PipelineStageFlagBits::eComputeShader | vk::PipelineStageFlagBits::eTransfer,
+            vk::PipelineStageFlagBits::eHost, {},
+            { { vk::AccessFlagBits::eShaderWrite | vk::AccessFlagBits::eTransferWrite, vk::AccessFlagBits::eHostRead } },
+            {}, {});
+        device->host_barrier_cmd.end();
+    }
+    return device->host_barrier_cmd;
+}
+
 void ggml_vk_wait_for_fence(ggml_backend_vk_context * ctx) {
     // Use waitForFences while most of the graph executes. Hopefully the CPU can sleep
     // during this wait.
@@ -1051,6 +1074,7 @@ std::unique_ptr<vk_queue> ggml_vk_create_queue(vk_device& device, uint32_t queue
 
     h->queue = device->device.getQueue2(queue_info2);
     h->device = device;
+    h->submit_epoch = &device->submit_epoch;
     // Avoid concurrent submissions on NVIDIA due to driver bug.
     if (device->vendor_id == VK_VENDOR_ID_NVIDIA) {
         h->device_submit_mutex = &device->queue_submit_mutex;
@@ -5615,6 +5639,7 @@ vk_device ggml_vk_get_device(size_t idx) {
 
         device->disable_fusion = getenv("GGML_VK_DISABLE_FUSION") != nullptr;
         device->disable_attn_vec = getenv("GGML_VK_DISABLE_ATTN_VEC") != nullptr;
+        device->disable_fast_readback = getenv("GGML_VK_DISABLE_FAST_READBACK") != nullptr;
         device->disable_mmv_rms = getenv("GGML_VK_DISABLE_MMV_RMS") != nullptr;
         device->disable_mmv_glu = getenv("GGML_VK_DISABLE_MMV_GLU") != nullptr;
         device->disable_stream_k = getenv("GGML_VK_DISABLE_STREAM_K") != nullptr;
@@ -14822,6 +14847,7 @@ void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
         ctx->submit_pending = true;
     }
 
+    uint64_t host_epoch = 0;
     if (ctx->submit_pending) {
         if (ctx->device->serialize_submissions) {
             ctx->submit_pending = false;
@@ -14839,11 +14865,20 @@ void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
             si.setPNext(&tl_info);
             ctx->device->compute_queue->handle->submit({ si }, ctx->fence);
             ctx->transfer_semaphore_last_submitted = ctx->transfer_semaphore.value;
+        } else if (vk::CommandBuffer hb = ggml_vk_host_barrier_cmd(ctx->device)) {
+            // Same cost as the empty submit, and leaves the results readable
+            // from mapped memory without another submit (see buffer_read_2d).
+            vk::SubmitInfo si{ 0, nullptr, nullptr, 1, &hb };
+            ctx->device->compute_queue->handle->submit({ si }, ctx->fence);
+            host_epoch = ggml_vk_tl_submit_epoch;
         } else {
             ctx->device->compute_queue->handle->submit({}, ctx->fence);
         }
         if (!ctx->device->serialize_submissions) {
             ggml_vk_wait_for_fence(ctx);
+            if (host_epoch) {
+                ctx->device->host_visible_epoch.store(host_epoch);
+            }
         }
         ctx->submit_pending = false;
         if (cmd_buf) {
@@ -18162,6 +18197,8 @@ GGML_BACKEND_DL_IMPL(ggml_backend_vk_reg)
 
 // out-of-lined header method definitions
 
+thread_local uint64_t ggml_vk_tl_submit_epoch = 0;
+
 void vk_queue_handle_synchronized::submit(vk::ArrayProxy<const vk::SubmitInfo> submits, vk::Fence fence) {
     // Workaround for NVIDIA driver bug
     std::unique_lock<std::mutex> device_guard;
@@ -18169,6 +18206,9 @@ void vk_queue_handle_synchronized::submit(vk::ArrayProxy<const vk::SubmitInfo> s
         device_guard = std::unique_lock<std::mutex>(*device_submit_mutex);
     }
     std::lock_guard<std::mutex> guard(mutex);
+    if (submit_epoch) {
+        ggml_vk_tl_submit_epoch = submit_epoch->fetch_add(1) + 1;
+    }
     try {
         queue.submit(submits, fence);
     } catch (vk::DeviceLostError &) {
@@ -18184,6 +18224,9 @@ void vk_queue_handle_unsynchronized::submit(vk::ArrayProxy<const vk::SubmitInfo>
     std::unique_lock<std::mutex> device_guard;
     if (device_submit_mutex) {
         device_guard = std::unique_lock<std::mutex>(*device_submit_mutex);
+    }
+    if (submit_epoch) {
+        ggml_vk_tl_submit_epoch = submit_epoch->fetch_add(1) + 1;
     }
     try {
         queue.submit(submits, fence);
@@ -18207,6 +18250,7 @@ vk_device_struct::~vk_device_struct() {
 
     ggml_vk_destroy_buffer(sync_staging);
 
+    if (host_barrier_pool) device.destroyCommandPool(host_barrier_pool);
     if (compute_queue) compute_queue->cmd_pool.destroy(device);
     if (transfer_queue) transfer_queue->cmd_pool.destroy(device);
 

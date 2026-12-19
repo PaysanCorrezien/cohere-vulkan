@@ -348,10 +348,15 @@ struct vk_command_pool {
     }
 };
 
+// Epoch of the calling thread's most recent queue submission.
+extern thread_local uint64_t ggml_vk_tl_submit_epoch;
+
 struct vk_queue_handle {
     vk::Queue queue;
     vk_device_ref device;
     std::mutex * device_submit_mutex = nullptr;
+    // Device-wide count of queue submissions (see vk_device_struct::submit_epoch).
+    std::atomic<uint64_t> * submit_epoch = nullptr;
     virtual void submit(vk::ArrayProxy<const vk::SubmitInfo> submits, vk::Fence fence) = 0;
     virtual void lock()   {}   // no-op by default (internally synchronized case)
     virtual void unlock() {}
@@ -709,6 +714,15 @@ class vk_memory_logger;
 struct vk_device_struct {
     std::recursive_mutex mutex;
     std::mutex queue_submit_mutex;
+    // Readback without a submit on UMA: every queue submit bumps submit_epoch;
+    // host_visible_epoch is the epoch at which a completed submit ended with a
+    // device->host memory barrier. While they are equal, nothing has run since,
+    // so host-coherent mapped memory can be read directly.
+    std::atomic<uint64_t> submit_epoch{0};
+    std::atomic<uint64_t> host_visible_epoch{UINT64_MAX};
+    vk::CommandPool host_barrier_pool;
+    vk::CommandBuffer host_barrier_cmd;
+    bool disable_fast_readback = false;
 
     // Guards compile_pending, all_pipelines, and the dynamic pipeline maps
     // (flash_attn, fa_mask_opt, solve_tri, conv2d, etc). The actual compile
