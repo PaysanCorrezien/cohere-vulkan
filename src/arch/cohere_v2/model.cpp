@@ -787,6 +787,12 @@ transcribe_status encode_piece(CohereV2Session *     s,
                   k == BackendKind::Sycl || k == BackendKind::OtherGpu;
     }
     cfg.dw_direct   = cfg.gpu || m->quantized_weights;
+    {
+        // On by default on GPUs; TRANSCRIBE_COHERE_V2_ENC_ROPE_EXT=0 keeps the
+        // table form.
+        const char * re = std::getenv("TRANSCRIBE_COHERE_V2_ENC_ROPE_EXT");
+        cfg.rope_ext    = cfg.gpu && !cfg.metal && !(re != nullptr && re[0] == '0');  // Metal: unmeasured
+    }
     EncoderGraph eg = build_encoder_graph(s->compute_ctx, m->weights, hp, cfg);
     out.T_full      = eg.T_full;
     out.T_valid     = eg.T_valid;
