@@ -50,6 +50,8 @@ struct EncoderConfig {
     // GPU: ggml's NEOX rope from positions instead of the six-op form over
     // cos / sin tables (lets backends fuse RMS_NORM, MUL, ROPE).
     bool      rope_ext     = false;
+    // GPU experiment: encoder self-attention as ggml_flash_attn_ext.
+    bool      flash_attn   = false;
 };
 
 struct EncoderGraph {

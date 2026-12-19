@@ -792,6 +792,8 @@ transcribe_status encode_piece(CohereV2Session *     s,
         // table form.
         const char * re = std::getenv("TRANSCRIBE_COHERE_V2_ENC_ROPE_EXT");
         cfg.rope_ext    = cfg.gpu && !cfg.metal && !(re != nullptr && re[0] == '0');  // Metal: unmeasured
+        const char * fa = std::getenv("TRANSCRIBE_COHERE_V2_ENC_FA");
+        cfg.flash_attn  = cfg.gpu && fa != nullptr && fa[0] == '1';
     }
     EncoderGraph eg = build_encoder_graph(s->compute_ctx, m->weights, hp, cfg);
     out.T_full      = eg.T_full;
