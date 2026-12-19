@@ -6383,6 +6383,12 @@ static vk_pipeline ggml_vk_get_dequantize_mul_mat_vec(ggml_backend_vk_context * 
         }
     }
 
+    // Experiment: force the workgroup size (GGML_VK_DMMV_WG=subgroup|large).
+    static const char * dmmv_wg_env = getenv("GGML_VK_DMMV_WG");
+    if (dmmv_wg_env && b_type != GGML_TYPE_Q8_1) {
+        dmmv_wg = strcmp(dmmv_wg_env, "large") == 0 ? DMMV_WG_SIZE_LARGE : DMMV_WG_SIZE_SUBGROUP;
+    }
+
     if (b_type == GGML_TYPE_Q8_1) {
         if (ctx->device->vendor_id == VK_VENDOR_ID_INTEL) {
             dmmv_wg = DMMV_WG_SIZE_SUBGROUP;
