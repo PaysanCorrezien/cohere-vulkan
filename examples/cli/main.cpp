@@ -699,7 +699,7 @@ int run_file(const cli_args & args, std::ofstream * output) {
 
 }  // namespace
 
-int main(int argc, char ** argv) {
+static int run_main(int argc, char ** argv) {
     cli_args args;
     if (!parse_args(argc, argv, args)) {
         print_usage(argv[0]);
@@ -748,4 +748,15 @@ int main(int argc, char ** argv) {
     }
 
     return run_file(args, output);
+}
+
+int main(int argc, char ** argv) {
+    const int rc = run_main(argc, argv);
+    // run_main has returned, so every model, session and file is closed. Skip
+    // exit-time library teardown: NVIDIA drivers (seen on 620.70.06) keep
+    // compiling shaders on their own thread, and that thread races exit()
+    // and corrupts the heap.
+    std::fflush(stdout);
+    std::fflush(stderr);
+    std::_Exit(rc);
 }
