@@ -7546,6 +7546,13 @@ static bool ggml_vk_should_use_mmvq(const vk_device& device, uint32_t m, uint32_
             }
         }
 
+        // Xe2 + Q8_0 mat-vec: MMVQ measured 7-10% faster end to end on
+        // Cohere Transcribe 2 Nano decode (k = 1024..3072) on an Arc 140V,
+        // Windows proprietary driver, interleaved runs.
+        if (device->architecture == vk_device_architecture::INTEL_XE2 && src0_type == GGML_TYPE_Q8_0) {
+            return true;
+        }
+
         if (device->driver_id == vk::DriverId::eIntelProprietaryWindows) {
             // Intel Windows proprietary driver MMVQ performance for !Q2/Q3/Q6 is worse than fp16,
             // see https://github.com/ggml-org/llama.cpp/issues/17628 and
