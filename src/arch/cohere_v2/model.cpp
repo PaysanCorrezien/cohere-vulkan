@@ -605,14 +605,20 @@ bool primary_is_cpu(const CohereV2Model * m) {
 // (1 = off; at most 16, which keeps a 2B graph within its node budget).
 constexpr int kDecodeUnroll = 4;
 
+// Vulkan: measured on an Intel Arc 140V (Lunar Lake, Windows), Nano Q8_0,
+// 6 s and 10 s clips, warm, interleaved runs: 2 steps cut 5-10% of total
+// time; 4 and 8 were no better. Other Vulkan GPUs are not measured yet.
+constexpr int kDecodeUnrollVulkan = 2;
+
 int decode_unroll(const CohereV2Model * m) {
-    if (m->plan.primary_kind != transcribe::BackendKind::Metal) {
+    const transcribe::BackendKind kind = m->plan.primary_kind;
+    if (kind != transcribe::BackendKind::Metal && kind != transcribe::BackendKind::Vulkan) {
         return 1;
     }
     if (const char * env = transcribe::env::str("TRANSCRIBE_COHERE_V2_DECODE_UNROLL"); env != nullptr && env[0]) {
         return std::clamp(std::atoi(env), 1, 16);
     }
-    return kDecodeUnroll;
+    return kind == transcribe::BackendKind::Metal ? kDecodeUnroll : kDecodeUnrollVulkan;
 }
 
 transcribe_status new_compute_ctx(CohereV2Session * s, size_t n_tensors, size_t graph_size) {
