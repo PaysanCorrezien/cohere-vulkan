@@ -713,6 +713,26 @@ struct vk_op_conv_transpose_1d_push_constants {
     int32_t s0;
 };
 
+struct vk_op_attn_vec_push_constants {
+    uint32_t n_kv;
+    uint32_t D;
+    uint32_t Dv;
+    uint32_t k_off;
+    uint32_t k_nb1;
+    uint32_t k_nb2;
+    uint32_t k_r;
+    uint32_t q_off;
+    uint32_t q_nb2;
+    uint32_t v_off;
+    uint32_t v_nb1;
+    uint32_t v_nb2;
+    uint32_t v_r;
+    uint32_t m_off;
+    uint32_t has_mask;
+    uint32_t o_off;
+    float    scale;
+};
+
 struct vk_op_snake_push_constants {
     uint32_t ne0;
     uint32_t ne1;

@@ -1,0 +1,159 @@
+#version 450
+
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+#include "types.glsl"
+
+// Fused single-query attention, the decode-step form of
+//   MUL_MAT(K, Q) -> SOFT_MAX(scale, mask) -> MUL_MAT(V, P)
+// with one query row per head. One workgroup per query head; every dot product
+// is spread over the lanes of one subgroup along its contiguous dimension (the
+// head dim for K rows, the key index for V rows), so loads coalesce.
+//   K [D, n_kv, Hk]   KV_TYPE, row t of head hk at k_off + t*k_nb1 + hk*k_nb2
+//   Q [D, 1, H]       float,   head h at q_off + h*q_nb2
+//   V [n_kv, Dv, Hv]  KV_TYPE, element (t, e) of head hv at v_off + t + e*v_nb1 + hv*v_nb2
+//   M [n_kv]          float,   optional additive mask, shared by all heads
+//   O [Dv, 1, H]      float,   head h at o_off + h*Dv
+// GQA: q head h reads K head h / k_r and V head h / v_r, as MUL_MAT broadcasts.
+layout (binding = 0) readonly  buffer K {KV_TYPE data_k[];};
+layout (binding = 1) readonly  buffer Q {float   data_q[];};
+layout (binding = 2) readonly  buffer V {KV_TYPE data_v[];};
+layout (binding = 3) readonly  buffer M {float   data_m[];};
+layout (binding = 4) writeonly buffer O {float   data_o[];};
+
+layout (constant_id = 0) const uint BLOCK_SIZE = 128;
+layout (local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
+
+layout (push_constant) uniform parameter {
+    uint n_kv;
+    uint D;
+    uint Dv;
+    uint k_off;
+    uint k_nb1;
+    uint k_nb2;
+    uint k_r;
+    uint q_off;
+    uint q_nb2;
+    uint v_off;
+    uint v_nb1;
+    uint v_nb2;
+    uint v_r;
+    uint m_off;
+    uint has_mask;
+    uint o_off;
+    float scale;
+} p;
+
+// Host side checks D, Dv <= ATTN_VEC_MAX_D and n_kv <= ATTN_VEC_MAX_KV.
+#define ATTN_VEC_MAX_D  256
+#define ATTN_VEC_MAX_KV 2048
+#define ATTN_VEC_MAX_SG 32
+#define ATTN_VEC_ROWS   8
+
+shared float sh_q[ATTN_VEC_MAX_D];
+shared float sh_p[ATTN_VEC_MAX_KV];
+shared float sh_red[ATTN_VEC_MAX_SG];
+
+void main() {
+    const uint h    = gl_WorkGroupID.x;
+    const uint tid  = gl_LocalInvocationID.x;
+    const uint sg   = gl_SubgroupID;
+    const uint nsg  = gl_NumSubgroups;
+    const uint lane = gl_SubgroupInvocationID;
+    const uint SG   = gl_SubgroupSize;
+
+    for (uint i = tid; i < p.D; i += BLOCK_SIZE) {
+        sh_q[i] = data_q[p.q_off + h * p.q_nb2 + i];
+    }
+    barrier();
+
+    // Scores, as MUL_MAT(K, Q) then the soft_max scale and mask: each
+    // subgroup takes ATTN_VEC_ROWS keys at a time, lanes along the head dim,
+    // so a lane has ATTN_VEC_ROWS independent loads in flight.
+    const uint k_base = p.k_off + (h / p.k_r) * p.k_nb2;
+    float      mx     = uintBitsToFloat(0xFF800000);  // -inf
+    for (uint t0 = sg * ATTN_VEC_ROWS; t0 < p.n_kv; t0 += nsg * ATTN_VEC_ROWS) {
+        float s[ATTN_VEC_ROWS];
+        [[unroll]] for (uint r = 0; r < ATTN_VEC_ROWS; ++r) {
+            s[r] = 0.0;
+        }
+        for (uint i = lane; i < p.D; i += SG) {
+            const float qi = sh_q[i];
+            [[unroll]] for (uint r = 0; r < ATTN_VEC_ROWS; ++r) {
+                const uint t = min(t0 + r, p.n_kv - 1);
+                s[r]         = fma(float(data_k[k_base + t * p.k_nb1 + i]), qi, s[r]);
+            }
+        }
+        [[unroll]] for (uint r = 0; r < ATTN_VEC_ROWS; ++r) {
+            const uint t = t0 + r;
+            float      v = subgroupAdd(s[r]) * p.scale;
+            if (t < p.n_kv) {
+                if (p.has_mask != 0) {
+                    v += data_m[p.m_off + t];
+                }
+                if (lane == 0) {
+                    sh_p[t] = v;
+                }
+                mx = max(mx, v);
+            }
+        }
+    }
+    if (lane == 0) {
+        sh_red[sg] = mx;
+    }
+    barrier();
+    mx = sh_red[0];
+    for (uint i = 1; i < nsg; ++i) {
+        mx = max(mx, sh_red[i]);
+    }
+    barrier();
+
+    float sum = 0.0;
+    for (uint t = tid; t < p.n_kv; t += BLOCK_SIZE) {
+        const float e = exp(sh_p[t] - mx);
+        sh_p[t]       = e;
+        sum += e;
+    }
+    sum = subgroupAdd(sum);
+    if (lane == 0) {
+        sh_red[sg] = sum;
+    }
+    barrier();
+    sum = 0.0;
+    for (uint i = 0; i < nsg; ++i) {
+        sum += sh_red[i];
+    }
+
+    // Normalize the probabilities before the V product, as SOFT_MAX does.
+    const float inv = 1.0 / sum;
+    for (uint t = tid; t < p.n_kv; t += BLOCK_SIZE) {
+        sh_p[t] *= inv;
+    }
+    barrier();
+
+    // Output, as MUL_MAT(V, P): each subgroup takes ATTN_VEC_ROWS V rows
+    // (output elements) at a time, lanes along the key index.
+    const uint v_base = p.v_off + (h / p.v_r) * p.v_nb2;
+    for (uint e0 = sg * ATTN_VEC_ROWS; e0 < p.Dv; e0 += nsg * ATTN_VEC_ROWS) {
+        float acc[ATTN_VEC_ROWS];
+        [[unroll]] for (uint r = 0; r < ATTN_VEC_ROWS; ++r) {
+            acc[r] = 0.0;
+        }
+        for (uint t = lane; t < p.n_kv; t += SG) {
+            const float pt = sh_p[t];
+            [[unroll]] for (uint r = 0; r < ATTN_VEC_ROWS; ++r) {
+                const uint e = min(e0 + r, p.Dv - 1);
+                acc[r]       = fma(float(data_v[v_base + e * p.v_nb1 + t]), pt, acc[r]);
+            }
+        }
+        [[unroll]] for (uint r = 0; r < ATTN_VEC_ROWS; ++r) {
+            const float o = subgroupAdd(acc[r]);
+            if (lane == 0 && e0 + r < p.Dv) {
+                data_o[p.o_off + h * p.Dv + e0 + r] = o;
+            }
+        }
+    }
+}
