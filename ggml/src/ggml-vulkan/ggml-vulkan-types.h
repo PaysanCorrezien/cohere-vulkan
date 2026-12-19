@@ -1062,6 +1062,8 @@ struct vk_device_struct {
 
     bool disable_fusion;
     bool disable_attn_vec;
+    bool disable_mmv_rms;
+    bool disable_mmv_glu;
     std::atomic<bool> fusion_stats_enabled {false};
     std::mutex fusion_mutex;
     std::map<std::string, uint64_t> fusion_counts;
@@ -1164,6 +1166,16 @@ typedef std::vector<vk_submission> vk_sequence;
 #define MAT_VEC_FUSION_FLAGS_SCALE0 0x4
 
 #define MAT_VEC_FUSION_FLAGS_SCALE1 0x8
+
+#define MAT_VEC_FUSION_FLAGS_RMS_B 0x10
+
+#define MAT_VEC_FUSION_FLAGS_GLU_B 0x20
+
+enum vk_mmv_prologue {
+    MMV_PROLOGUE_NONE,
+    MMV_PROLOGUE_RMS_NORM_MUL,  // RMS_NORM, MUL -> MUL_MAT
+    MMV_PROLOGUE_SWIGLU,        // GLU (swiglu, packed) -> MUL_MAT [-> ADD]
+};
 
 struct vk_staging_memcpy {
     vk_staging_memcpy(void * _dst, const void * _src, size_t _n) : dst(_dst), src(_src), n(_n) {}
@@ -1372,6 +1384,10 @@ struct ggml_backend_vk_context {
     bool fused_topk_qsa {};
     bool fused_hc_post_gate {};
     bool fused_attn_vec {};
+    // MMV_PROLOGUE_*: the fusion starts with this many nodes that become the
+    // B prologue of the MUL_MAT that follows them (mul_mat_vec.comp).
+    int mmv_prologue {};
+    int mmv_prologue_nodes {};
     rms_norm_mode fused_rms_norm_mode {RMS_NORM_COUNT};
 
     // for GGML_VK_PERF_LOGGER

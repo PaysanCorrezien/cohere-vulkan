@@ -4,6 +4,10 @@
 #define MAT_VEC_FUSION_FLAGS_BIAS1 0x2
 #define MAT_VEC_FUSION_FLAGS_SCALE0 0x4
 #define MAT_VEC_FUSION_FLAGS_SCALE1 0x8
+// B prologues (mul_mat_vec.comp, quantized A only): B is rms_norm(B) * fuse0, or
+// swiglu of the gate / up halves of B (see ggml_vk_can_fuse_mmv_prologue).
+#define MAT_VEC_FUSION_FLAGS_RMS_B  0x10
+#define MAT_VEC_FUSION_FLAGS_GLU_B  0x20
 
 layout (binding = 0) readonly buffer A {A_TYPE data_a[];};
 #if defined(A_TYPEV4)

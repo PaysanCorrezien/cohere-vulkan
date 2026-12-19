@@ -59,6 +59,9 @@ struct vk_mat_vec_push_constants {
     uint32_t ne12;
     uint32_t broadcast2;
     uint32_t broadcast3;
+    float    rms_eps;  // MAT_VEC_FUSION_FLAGS_RMS_B
+    uint32_t glu_g4;   // MAT_VEC_FUSION_FLAGS_GLU_B: gate / up offsets in B, in vec4s
+    uint32_t glu_u4;
 };
 
 struct vk_mat_vec_p021_push_constants {

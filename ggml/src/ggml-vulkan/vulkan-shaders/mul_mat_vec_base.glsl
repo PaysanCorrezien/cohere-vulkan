@@ -37,6 +37,9 @@ layout (push_constant) uniform parameter
     uint ne12;
     uint broadcast2;
     uint broadcast3;
+    float rms_eps;  // MAT_VEC_FUSION_FLAGS_RMS_B
+    uint glu_g4;    // MAT_VEC_FUSION_FLAGS_GLU_B: gate / up offsets in B, in vec4s
+    uint glu_u4;
 #endif
 } p;
 

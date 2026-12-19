@@ -1,7 +1,10 @@
 // Checks the op sequences that ggml-vulkan fuses for the cohere_v2 decoder
 // against the CPU backend: each case builds a small graph with random inputs,
 // computes it on both backends and prints the normalized mean squared error of
-// the output (the test-backend-ops metric).
+// the output (the test-backend-ops metric) against two CPU references: one
+// with quantized weights as their dequantized f32 values (exact), one with the
+// quantized weights themselves (the CPU quantizes activations to q8 for those,
+// as device MMVQ paths do). A case passes if either error is below 1e-6.
 //
 // usage: fusion_check [--bench] [backend-name-substring]   (default: Vulkan)
 //   --bench   also time each case's graph on the device (median of 200 runs,
@@ -34,6 +37,20 @@ struct Case {
     std::function<void(ggml_tensor *, std::vector<float> &)>                    fill;
 };
 
+// Set while building the CPU reference graph: quantized inputs become f32
+// tensors holding the dequantized values (ref_type remembers the original).
+bool                                         g_reference = false;
+std::vector<std::pair<ggml_tensor *, ggml_type>> g_ref_types;
+
+ggml_type ref_type(ggml_tensor * t) {
+    for (const auto & rt : g_ref_types) {
+        if (rt.first == t) {
+            return rt.second;
+        }
+    }
+    return t->type;
+}
+
 void fill_random(ggml_tensor * t, std::vector<float> & v, std::mt19937 & rng) {
     std::uniform_real_distribution<float> d(-1.0f, 1.0f);
     v.resize(static_cast<size_t>(ggml_nelements(t)));
@@ -42,7 +59,14 @@ void fill_random(ggml_tensor * t, std::vector<float> & v, std::mt19937 & rng) {
     }
 }
 
-void set_tensor(ggml_tensor * t, const std::vector<float> & v) {
+void set_tensor(ggml_tensor * t, std::vector<float> v) {
+    const ggml_type orig = ref_type(t);
+    if (orig != t->type) {
+        // Round-trip through the original quantization so both backends see the same weights.
+        std::vector<uint8_t> q(ggml_row_size(orig, t->ne[0]) * ggml_nrows(t));
+        ggml_quantize_chunk(orig, v.data(), q.data(), 0, ggml_nrows(t), t->ne[0], nullptr);
+        ggml_get_type_traits(orig)->to_float(q.data(), v.data(), static_cast<int64_t>(v.size()));
+    }
     if (t->type == GGML_TYPE_F32) {
         ggml_backend_tensor_set(t, v.data(), 0, v.size() * sizeof(float));
     } else if (t->type == GGML_TYPE_F16) {
@@ -58,7 +82,10 @@ void set_tensor(ggml_tensor * t, const std::vector<float> & v) {
     }
 }
 
-std::vector<float> run(ggml_backend_t backend, const Case & c, uint32_t seed, double * bench_us = nullptr) {
+std::vector<float> run(ggml_backend_t backend, const Case & c, uint32_t seed, bool reference,
+                       double * bench_us = nullptr) {
+    g_reference = reference;
+    g_ref_types.clear();
     ggml_init_params ip = { ggml_tensor_overhead() * 256 + ggml_graph_overhead(), nullptr, true };
     ggml_context *   ctx = ggml_init(ip);
     std::vector<ggml_tensor *> inputs;
@@ -106,7 +133,11 @@ double nmse(const std::vector<float> & a, const std::vector<float> & b) {
 
 ggml_tensor * input(ggml_context * ctx, std::vector<ggml_tensor *> & in, ggml_type t, int64_t a, int64_t b = 1,
                     int64_t c = 1, const char * name = "in") {
-    ggml_tensor * x = ggml_new_tensor_3d(ctx, t, a, b, c);
+    const bool    deq = g_reference && ggml_is_quantized(t);
+    ggml_tensor * x   = ggml_new_tensor_3d(ctx, deq ? GGML_TYPE_F32 : t, a, b, c);
+    if (deq) {
+        g_ref_types.emplace_back(x, t);
+    }
     ggml_set_name(x, name);
     in.push_back(x);
     return x;
@@ -140,6 +171,50 @@ Case attn_case(ggml_type kv, int D, int H, int Hkv, int n_ctx, int n_kv, bool ma
         } else if (std::strcmp(t->name, "q") == 0) {
             for (auto & x : v) {
                 x *= 4.0f;  // sharper softmax than uniform noise
+            }
+        }
+    };
+    return c;
+}
+
+// rms_norm(x) * w as the B of a quantized mat-vec (decoder q / qkv / gate-up / logits).
+Case rms_mmv_case(ggml_type wt, int K, int M) {
+    Case c;
+    c.name  = std::string("rms_norm_mul_mat_vec ") + ggml_type_name(wt) + " K=" + std::to_string(K) + " M=" + std::to_string(M);
+    c.build = [=](ggml_context * ctx, std::vector<ggml_tensor *> & in) {
+        ggml_tensor * x = input(ctx, in, GGML_TYPE_F32, K, 1, 1, "x");
+        ggml_tensor * g = input(ctx, in, GGML_TYPE_F32, K, 1, 1, "g");
+        ggml_tensor * W = input(ctx, in, wt, K, M, 1, "w");
+        return ggml_mul_mat(ctx, W, ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-5f), g));
+    };
+    c.fill = [](ggml_tensor * t, std::vector<float> & v) {
+        if (std::strcmp(t->name, "x") == 0) {
+            for (auto & x : v) {
+                x *= 7.0f;  // a residual stream is not unit-scaled
+            }
+        }
+    };
+    return c;
+}
+
+// swiglu(gate || up) as the B of the down projection, with the residual add.
+Case glu_mmv_case(ggml_type wt, int K, int M, bool add) {
+    Case c;
+    c.name  = std::string("swiglu_mul_mat_vec") + (add ? "_add " : " ") + ggml_type_name(wt) + " K=" + std::to_string(K) +
+             " M=" + std::to_string(M);
+    c.build = [=](ggml_context * ctx, std::vector<ggml_tensor *> & in) {
+        ggml_tensor * gu = input(ctx, in, GGML_TYPE_F32, 2 * K, 1, 1, "gu");
+        ggml_tensor * W  = input(ctx, in, wt, K, M, 1, "w");
+        ggml_tensor * y  = ggml_mul_mat(ctx, W, ggml_swiglu(ctx, gu));
+        if (add) {
+            y = ggml_add(ctx, input(ctx, in, GGML_TYPE_F32, M, 1, 1, "res"), y);
+        }
+        return y;
+    };
+    c.fill = [](ggml_tensor * t, std::vector<float> & v) {
+        if (std::strcmp(t->name, "gu") == 0) {
+            for (auto & x : v) {
+                x *= 4.0f;
             }
         }
     };
@@ -186,15 +261,25 @@ int main(int argc, char ** argv) {
         cases.push_back(attn_case(kv, 80, 4, 4, 33, 33, false));     // odd sizes
     }
 
+    for (ggml_type wt : { GGML_TYPE_Q4_0, GGML_TYPE_Q8_0, GGML_TYPE_Q5_1 }) {
+        cases.push_back(rms_mmv_case(wt, 1024, 2048));   // self qkv
+        cases.push_back(rms_mmv_case(wt, 1024, 1024));   // cross q
+        cases.push_back(rms_mmv_case(wt, 1024, 16384));  // logits
+        cases.push_back(rms_mmv_case(wt, 768, 96));      // odd sizes
+        cases.push_back(glu_mmv_case(wt, 3072, 1024, true));
+        cases.push_back(glu_mmv_case(wt, 3072, 1024, false));
+        cases.push_back(glu_mmv_case(wt, 256, 40, true));
+    }
+
     int failed = 0;
     for (const Case & c : cases) {
         double       us  = 0;
-        const auto   a   = run(backend, c, 1234, bench ? &us : nullptr);
-        const auto   b   = run(cpu, c, 1234);
-        const double err = nmse(a, b);
-        const bool   ok  = err < 1e-6;  // test-backend-ops' default bound
+        const auto   a   = run(backend, c, 1234, false, bench ? &us : nullptr);
+        const double e_x = nmse(a, run(cpu, c, 1234, true));
+        const double e_q = nmse(a, run(cpu, c, 1234, false));
+        const bool   ok  = std::min(e_x, e_q) < 1e-6;  // test-backend-ops' default bound
         failed += ok ? 0 : 1;
-        std::printf("%-6s %-56s nmse %.3e", ok ? "OK" : "FAIL", c.name.c_str(), err);
+        std::printf("%-6s %-56s nmse exact %.3e cpu %.3e", ok ? "OK" : "FAIL", c.name.c_str(), e_x, e_q);
         if (bench) {
             std::printf("  %8.1f us", us);
         }

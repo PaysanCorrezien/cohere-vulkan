@@ -5615,6 +5615,8 @@ vk_device ggml_vk_get_device(size_t idx) {
 
         device->disable_fusion = getenv("GGML_VK_DISABLE_FUSION") != nullptr;
         device->disable_attn_vec = getenv("GGML_VK_DISABLE_ATTN_VEC") != nullptr;
+        device->disable_mmv_rms = getenv("GGML_VK_DISABLE_MMV_RMS") != nullptr;
+        device->disable_mmv_glu = getenv("GGML_VK_DISABLE_MMV_GLU") != nullptr;
         device->disable_stream_k = getenv("GGML_VK_DISABLE_STREAM_K") != nullptr;
         device->force_stream_k = getenv("GGML_VK_FORCE_STREAM_K") != nullptr;
 
@@ -7598,6 +7600,29 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
     const ggml_tensor * src0 = dst->src[swap_inputs ? 1 : 0];
     const ggml_tensor * src1 = dst->src[swap_inputs ? 0 : 1];
 
+    // B prologue (ggml_vk_can_fuse_mmv_prologue): node_idx is the MUL_MAT, the
+    // prologue nodes come before it and only the ADD epilogue after it.
+    const int prologue_nodes = ctx->mmv_prologue != MMV_PROLOGUE_NONE ? ctx->mmv_prologue_nodes : 0;
+    const int epilogue_nodes = ctx->num_additional_fused_ops - prologue_nodes;
+    const ggml_tensor * b_input = src1;  // the tensor the shader reads as B
+    const ggml_tensor * rms_w   = nullptr;
+    float    rms_eps = 0.0f;
+    uint32_t glu_g4 = 0, glu_u4 = 0;
+    if (ctx->mmv_prologue == MMV_PROLOGUE_RMS_NORM_MUL) {
+        const ggml_tensor * rms = cgraph->nodes[node_idx - prologue_nodes];
+        const ggml_tensor * mul = cgraph->nodes[node_idx - prologue_nodes + 1];
+        b_input = rms->src[0];
+        rms_w   = mul->src[0] == rms ? mul->src[1] : mul->src[0];
+        memcpy(&rms_eps, rms->op_params, sizeof(float));
+    } else if (ctx->mmv_prologue == MMV_PROLOGUE_SWIGLU) {
+        const ggml_tensor * glu = cgraph->nodes[node_idx - prologue_nodes];
+        const bool swapped = ggml_get_op_params_i32(glu, 1) != 0;
+        const uint32_t k4 = (uint32_t) (src1->ne[0] / 4);
+        b_input = glu->src[0];
+        glu_g4  = swapped ? k4 : 0;
+        glu_u4  = swapped ? 0 : k4;
+    }
+
     VK_LOG_DEBUG("ggml_vk_mul_mat_vec_q_f16((" << src0 << ", name=" << src0->name << ", type=" << src0->type << ", ne0=" << src0->ne[0] << ", ne1=" << src0->ne[1] << ", ne2=" << src0->ne[2] << ", ne3=" << src0->ne[3] << ", nb0=" << src0->nb[0] << ", nb1=" << src0->nb[1] << ", nb2=" << src0->nb[2] << ", nb3=" << src0->nb[3];
     std::cerr << "), (" << src1 << ", name=" << src1->name << ", type=" << src1->type << ", ne0=" << src1->ne[0] << ", ne1=" << src1->ne[1] << ", ne2=" << src1->ne[2] << ", ne3=" << src1->ne[3] << ", nb0=" << src1->nb[0] << ", nb1=" << src1->nb[1] << ", nb2=" << src1->nb[2] << ", nb3=" << src1->nb[3];
     std::cerr << "), (" << dst << ", name=" << dst->name << ", type=" << dst->type << ", ne0=" << dst->ne[0] << ", ne1=" << dst->ne[1] << ", ne2=" << dst->ne[2] << ", ne3=" << dst->ne[3] << ", nb0=" << dst->nb[0] << ", nb1=" << dst->nb[1] << ", nb2=" << dst->nb[2] << ", nb3=" << dst->nb[3];
@@ -7637,6 +7662,8 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
     const ggml_type y_kernel_type = widen_bf16 ? GGML_TYPE_F32 : src1->type;
     const bool f16_f32_kernel = y_kernel_type == GGML_TYPE_F32;
     bool quantize_y = ctx->device->integer_dot_signed && src1->type == GGML_TYPE_F32 && ggml_is_contiguous(src1) && !y_non_contig && (ne11 * ne10) % 4 == 0 && (swap_inputs || ggml_vk_src1_prec_allows_q8(dst)) && ggml_vk_should_use_mmvq(ctx->device, ne01, ne11, ne10, src0->type);
+    // The prologue lives in the f32-B mul_mat_vec shader (the matcher checks this path).
+    GGML_ASSERT(prologue_nodes == 0 || (!quantize_y && !y_non_contig && !x_non_contig));
 
     vk_pipeline to_fp16_vk_0 = nullptr;
     vk_pipeline to_fp16_vk_1 = nullptr;
@@ -7712,9 +7739,9 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
         }
     }
 
-    vk_subbuffer d_D = ggml_vk_tensor_subbuffer(ctx, cgraph->nodes[node_idx + ctx->num_additional_fused_ops]);
+    vk_subbuffer d_D = ggml_vk_tensor_subbuffer(ctx, cgraph->nodes[node_idx + epilogue_nodes]);
     vk_subbuffer d_Qx = ggml_vk_tensor_subbuffer(ctx, src0);
-    vk_subbuffer d_Qy = ggml_vk_tensor_subbuffer(ctx, src1);
+    vk_subbuffer d_Qy = ggml_vk_tensor_subbuffer(ctx, b_input);
     vk_subbuffer d_X, d_Y;
 
     if (qx_needs_dequant) {
@@ -7791,16 +7818,23 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
     uint32_t fusion_flags = 0;
 
     vk_subbuffer d_F0 = d_D;
-    if (ctx->num_additional_fused_ops > 0) {
+    if (epilogue_nodes > 0) {
         const ggml_tensor * add = cgraph->nodes[node_idx + 1];
         const ggml_tensor * bias = add->src[0] == dst ? add->src[1] : add->src[0];
 
         d_F0 = ggml_vk_tensor_subbuffer(ctx, bias);
         fusion_flags |= MAT_VEC_FUSION_FLAGS_BIAS0;
     }
+    if (ctx->mmv_prologue == MMV_PROLOGUE_RMS_NORM_MUL) {
+        GGML_ASSERT(epilogue_nodes == 0);
+        d_F0 = ggml_vk_tensor_subbuffer(ctx, rms_w);
+        fusion_flags |= MAT_VEC_FUSION_FLAGS_RMS_B;
+    } else if (ctx->mmv_prologue == MMV_PROLOGUE_SWIGLU) {
+        fusion_flags |= MAT_VEC_FUSION_FLAGS_GLU_B;
+    }
 
     vk_subbuffer d_F1 = d_D;
-    if (ctx->num_additional_fused_ops == 2) {
+    if (epilogue_nodes == 2) {
         const ggml_tensor * add = cgraph->nodes[node_idx + 2];
         const ggml_tensor * bias = add->src[0] == cgraph->nodes[node_idx + 1] ? add->src[1] : add->src[0];
 
@@ -7819,6 +7853,7 @@ static void ggml_vk_mul_mat_vec_q_f16(ggml_backend_vk_context * ctx, vk_context&
             stride_batch_x, stride_batch_y, stride_batch_d,
             fusion_flags, base_work_group_y,
             (uint32_t)ne02, (uint32_t)ne12, (uint32_t)r2, (uint32_t)r3,
+            rms_eps, glu_g4, glu_u4,
         };
         ggml_vk_dispatch_pipeline(ctx, subctx, dmmv,
                                   {
@@ -13798,6 +13833,12 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
 
         break;
     case GGML_OP_RMS_NORM:
+        if (ctx->mmv_prologue == MMV_PROLOGUE_RMS_NORM_MUL) {
+            ggml_vk_mul_mat_vec_q_f16(ctx, compute_ctx, cgraph, node_idx + ctx->mmv_prologue_nodes);
+            // A preceding ADD may have set up rms partials for this RMS_NORM: unused, release them.
+            ggml_vk_rms_norm_finish(ctx, src0);
+            break;
+        }
         ggml_vk_rms_norm(ctx, compute_ctx, cgraph, node_idx, (float *)node->op_params);
         break;
     case GGML_OP_RMS_NORM_BACK:
@@ -13850,6 +13891,10 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
         }
         break;
     case GGML_OP_GLU:
+        if (ctx->mmv_prologue == MMV_PROLOGUE_SWIGLU) {
+            ggml_vk_mul_mat_vec_q_f16(ctx, compute_ctx, cgraph, node_idx + ctx->mmv_prologue_nodes);
+            break;
+        }
         switch (ggml_get_glu_op(node)) {
         case GGML_GLU_OP_GEGLU:
         case GGML_GLU_OP_REGLU:
@@ -15477,6 +15522,103 @@ static int ggml_vk_can_fuse_attn_vec(ggml_backend_vk_context * ctx, const struct
     return kqv_idx - node_idx;
 }
 
+// B prologue of a mat-vec: RMS_NORM, MUL -> MUL_MAT (rms_norm(x) * w as B), or
+// GLU(swiglu, packed gate || up) -> MUL_MAT [-> ADD]. Only for the f32-B
+// mul_mat_vec.comp path with K_PER_ITER 8 (legacy quants), one B column.
+// Returns the number of nodes after node_idx the fusion consumes, or 0, and
+// sets *prologue / *prologue_nodes.
+static int ggml_vk_can_fuse_mmv_prologue(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx,
+                                         int * prologue, int * prologue_nodes) {
+    const ggml_tensor * first = cgraph->nodes[node_idx];
+    int mode = MMV_PROLOGUE_NONE;
+    int n_pro = 0;
+    if (first->op == GGML_OP_RMS_NORM && !ctx->device->disable_mmv_rms) {
+        mode  = MMV_PROLOGUE_RMS_NORM_MUL;
+        n_pro = 2;
+    } else if (first->op == GGML_OP_GLU && !ctx->device->disable_mmv_glu) {
+        mode  = MMV_PROLOGUE_SWIGLU;
+        n_pro = 1;
+    } else {
+        return 0;
+    }
+    // The MUL_MAT may follow the prologue after zero-cost view nodes.
+    int mm_idx = node_idx + n_pro;
+    for (int skipped = 0; mm_idx < cgraph->n_nodes && skipped < 4 && ggml_vk_is_empty(cgraph->nodes[mm_idx]); ++skipped) {
+        ++mm_idx;
+    }
+    if (mm_idx >= cgraph->n_nodes) {
+        return 0;
+    }
+    const ggml_tensor * mm = cgraph->nodes[mm_idx];
+    if (mm->op != GGML_OP_MUL_MAT || (mm->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+        return 0;
+    }
+    for (int k = node_idx; k < node_idx + n_pro; ++k) {
+        if (!ggml_node_has_n_uses(cgraph, k, 1) || (cgraph->nodes[k]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
+            return 0;
+        }
+    }
+    const ggml_tensor * src0 = mm->src[0];
+    const ggml_tensor * src1 = mm->src[1];  // the last prologue node
+    if (src1 != cgraph->nodes[node_idx + n_pro - 1]) {
+        return 0;
+    }
+    // mul_mat_vec.comp with K_PER_ITER 8.
+    switch (src0->type) {
+        case GGML_TYPE_Q4_0: case GGML_TYPE_Q4_1: case GGML_TYPE_Q5_0: case GGML_TYPE_Q5_1: case GGML_TYPE_Q8_0:
+            break;
+        default:
+            return 0;
+    }
+    const int64_t K = src0->ne[0];
+    if (src1->type != GGML_TYPE_F32 || mm->type != GGML_TYPE_F32 || src1->ne[0] != K || K % 32 != 0 ||
+        ggml_nrows(src1) != 1 || src0->ne[2] != 1 || src0->ne[3] != 1 || !ggml_is_contiguous(src0) ||
+        !ggml_is_contiguous(mm) || ggml_nbytes(src0) > ctx->device->properties.limits.maxStorageBufferRange ||
+        src0->ne[1] > ctx->device->properties.limits.maxComputeWorkGroupCount[0]) {
+        return 0;
+    }
+    // ggml_vk_mul_mat would route this to ggml_vk_mul_mat_vec_q_f16, and that
+    // must pick the f32-B shader, not MMVQ.
+    if (ggml_vk_can_use_fwht(ctx, src1, mm) ||
+        (ctx->device->integer_dot_signed && ggml_vk_should_use_mmvq(ctx->device, src0->ne[1], 1, K, src0->type))) {
+        return 0;
+    }
+    int n_epi = 0;
+    if (mode == MMV_PROLOGUE_RMS_NORM_MUL) {
+        const ggml_tensor * rms = first;
+        const ggml_tensor * mul = cgraph->nodes[node_idx + 1];
+        if (mul->op != GGML_OP_MUL || (mul->src[0] != rms && mul->src[1] != rms)) {
+            return 0;
+        }
+        const ggml_tensor * x = rms->src[0];
+        const ggml_tensor * w = mul->src[0] == rms ? mul->src[1] : mul->src[0];
+        if (x->type != GGML_TYPE_F32 || rms->type != GGML_TYPE_F32 || mul->type != GGML_TYPE_F32 ||
+            w->type != GGML_TYPE_F32 || !ggml_is_contiguous(x) || !ggml_is_contiguous(w) ||
+            x->ne[0] != K || ggml_nrows(x) != 1 || ggml_nelements(w) != K ||
+            get_misalign_bytes(ctx, x) != 0 || get_misalign_bytes(ctx, w) != 0) {
+            return 0;
+        }
+        // Keep MUL_MAT + ADD where it applies: the RMS prologue uses fuse0 for w.
+        if (ggml_vk_can_fuse(ctx, cgraph, mm_idx, { GGML_OP_MUL_MAT, GGML_OP_ADD })) {
+            return 0;
+        }
+    } else {
+        const ggml_tensor * glu = first;
+        const ggml_tensor * gu  = glu->src[0];
+        if (ggml_get_glu_op(glu) != GGML_GLU_OP_SWIGLU || glu->src[1] != nullptr || gu->type != GGML_TYPE_F32 ||
+            glu->type != GGML_TYPE_F32 || !ggml_is_contiguous(gu) || gu->ne[0] != 2 * K || ggml_nrows(gu) != 1 ||
+            get_misalign_bytes(ctx, gu) != 0) {
+            return 0;
+        }
+        if (ggml_vk_can_fuse(ctx, cgraph, mm_idx, { GGML_OP_MUL_MAT, GGML_OP_ADD })) {
+            n_epi = 1;
+        }
+    }
+    *prologue       = mode;
+    *prologue_nodes = mm_idx - node_idx;
+    return mm_idx - node_idx + n_epi;
+}
+
 bool ggml_vk_can_fuse_snake(ggml_backend_vk_context * ctx, const struct ggml_cgraph * cgraph, int node_idx) {
     GGML_UNUSED(ctx);
     if (!ggml_can_fuse(cgraph, node_idx, snake_pattern)) {
@@ -15821,6 +15963,8 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         ctx->fused_topk_qsa = false;
         ctx->fused_hc_post_gate = false;
         ctx->fused_attn_vec = false;
+        ctx->mmv_prologue = MMV_PROLOGUE_NONE;
+        ctx->mmv_prologue_nodes = 0;
         ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
         const char *fusion_string {};
         if (!ctx->device->disable_fusion) {
@@ -15829,7 +15973,23 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
             if (num_adds == 0 && cgraph->nodes[i]->op == GGML_OP_MUL_MAT) {
                 attn_vec_extra = ggml_vk_can_fuse_attn_vec(ctx, cgraph, i);
             }
-            if (attn_vec_extra) {
+            int mmv_pro = MMV_PROLOGUE_NONE, mmv_pro_nodes = 0, mmv_extra = 0;
+            if (num_adds == 0 && (cgraph->nodes[i]->op == GGML_OP_RMS_NORM || cgraph->nodes[i]->op == GGML_OP_GLU)) {
+                mmv_extra = ggml_vk_can_fuse_mmv_prologue(ctx, cgraph, i, &mmv_pro, &mmv_pro_nodes);
+            }
+            if (mmv_extra) {
+                ctx->num_additional_fused_ops = mmv_extra;
+                ctx->mmv_prologue = mmv_pro;
+                ctx->mmv_prologue_nodes = mmv_pro_nodes;
+                fusion_string = mmv_pro == MMV_PROLOGUE_RMS_NORM_MUL ? "RMS_NORM_MUL_MAT_VEC" :
+                                mmv_extra > mmv_pro_nodes ? "SWIGLU_MUL_MAT_VEC_ADD" : "SWIGLU_MUL_MAT_VEC";
+                std::fill_n(op_srcs_fused_elementwise, ctx->num_additional_fused_ops + 1, false);
+                // The ADD epilogue reads its other operand at the element it
+                // writes, like MUL_MAT_ADD, so it may run in place.
+                if (mmv_extra > mmv_pro_nodes) {
+                    op_srcs_fused_elementwise[mmv_extra] = true;
+                }
+            } else if (attn_vec_extra) {
                 ctx->num_additional_fused_ops = attn_vec_extra;
                 ctx->fused_attn_vec = true;
                 fusion_string = "ATTN_VEC";
@@ -16073,6 +16233,8 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                 ctx->fused_topk_qsa = false;
                 ctx->fused_hc_post_gate = false;
                 ctx->fused_attn_vec = false;
+                ctx->mmv_prologue = MMV_PROLOGUE_NONE;
+                ctx->mmv_prologue_nodes = 0;
                 ctx->fused_rms_norm_mode = RMS_NORM_COUNT;
                 fusion_string = nullptr;
             }
@@ -16220,6 +16382,36 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                     params->add_alloc_dep(params->user_data, t, kqv);
                 }
             }
+        }
+    }
+    // The mat-vec B prologues read the prologue's input while the MUL_MAT (or
+    // its fused ADD) writes: keep it allocated until then.
+    if (params && !ctx->device->disable_fusion) {
+        for (int i = 0; i + 1 < graph->n_nodes; ++i) {
+            ggml_tensor * n = graph->nodes[i];
+            int mm = -1;
+            if (n->op == GGML_OP_RMS_NORM && !ctx->device->disable_mmv_rms && i + 2 < graph->n_nodes &&
+                graph->nodes[i + 1]->op == GGML_OP_MUL && graph->nodes[i + 2]->op == GGML_OP_MUL_MAT &&
+                graph->nodes[i + 2]->src[1] == graph->nodes[i + 1]) {
+                mm = i + 2;
+            } else if (n->op == GGML_OP_GLU && !ctx->device->disable_mmv_glu) {
+                int k = i + 1;
+                while (k < graph->n_nodes && k < i + 5 && ggml_vk_is_empty(graph->nodes[k])) {
+                    ++k;
+                }
+                if (k < graph->n_nodes && graph->nodes[k]->op == GGML_OP_MUL_MAT && graph->nodes[k]->src[1] == n) {
+                    mm = k;
+                }
+            }
+            if (mm < 0 || graph->nodes[mm]->src[1]->ne[1] != 1) {
+                continue;
+            }
+            ggml_tensor * until = graph->nodes[mm];
+            if (mm + 1 < graph->n_nodes && graph->nodes[mm + 1]->op == GGML_OP_ADD &&
+                (graph->nodes[mm + 1]->src[0] == until || graph->nodes[mm + 1]->src[1] == until)) {
+                until = graph->nodes[mm + 1];
+            }
+            params->add_alloc_dep(params->user_data, n->src[0], until);
         }
     }
 

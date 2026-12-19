@@ -16,6 +16,51 @@ layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
 uint a_offset, b_offset, d_offset, y_offset;
 
+#if K_PER_ITER == 8 && !defined(MUL_MAT_ID) && defined(B_TYPEV4)
+#define MMV_B_PROLOGUE 1
+layout (binding = 3) readonly buffer Fuse0V4 {vec4 data_fuse0_v4[];};
+
+// Per-thread sum of squares of the B elements this thread loaded (RMS_B).
+float b_sumsq = 0.0;
+
+// B as the matmul sees it, for the vec4 at index i4 of the (single) B column.
+vec4 load_b4(const uint i4) {
+    if ((p.fusion_flags & (MAT_VEC_FUSION_FLAGS_RMS_B | MAT_VEC_FUSION_FLAGS_GLU_B)) == 0) {
+        return vec4(data_b_v4[i4]);
+    }
+    if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_GLU_B) != 0) {
+        // swiglu, as swiglu.comp: silu(gate) * up.
+        const vec4 g = vec4(data_b_v4[p.glu_g4 + i4]);
+        const vec4 u = vec4(data_b_v4[p.glu_u4 + i4]);
+        return g / (1.0f + exp(-g)) * u;
+    }
+    // rms_norm(x) * w: x * w here, the 1/rms factor once the sum is known.
+    const vec4 b = vec4(data_b_v4[i4]);
+    b_sumsq += dot(b, b);
+    return b * data_fuse0_v4[i4];
+}
+
+shared float sh_sumsq[BLOCK_SIZE];
+
+float reduce_sumsq(const uint tid) {
+    sh_sumsq[tid] = b_sumsq;
+    barrier();
+    [[unroll]] for (uint s = BLOCK_SIZE / 2; s > 0; s >>= 1) {
+        if (tid < s) {
+            sh_sumsq[tid] += sh_sumsq[tid + s];
+        }
+        barrier();
+    }
+    const float r = sh_sumsq[0];
+    barrier();
+    return r;
+}
+#elif K_PER_ITER == 8
+vec4 load_b4(const uint i4) {
+    return vec4(data_b_v4[i4]);
+}
+#endif
+
 vec4 load_b(const uint j, const uint iybs, const uint iqs, const bool lastiter, out bool OOB_y, out bool OOB_z, out bool OOB_w) {
     // Check if the latter elements are OOB, and don't fetch B or accumulate it.
     OOB_y = lastiter && (iybs + iqs + y_offset >= p.ncols);
@@ -53,13 +98,13 @@ void iter(inout FLOAT_TYPE temp[NUM_COLS][NUM_ROWS], const uint first_row, const
 #if QUANT_R == 2
         // Note that we end up fetching bogus elements here, but its fine as they'll be
         // within an accessible block.
-        const vec4 bv02 = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + iybs + iqs) / 4]);
-        const vec4 bv13 = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + iybs + iqs + y_offset) / 4]);
+        const vec4 bv02 = load_b4((j*p.batch_stride_b + b_offset + iybs + iqs) / 4);
+        const vec4 bv13 = load_b4((j*p.batch_stride_b + b_offset + iybs + iqs + y_offset) / 4);
         const vec4 bv0 = vec4(bv02.x, bv13.x, bv02.y, bv13.y);
         const vec4 bv1 = vec4(bv02.z, bv13.z, bv02.w, bv13.w);
 #else
-        const vec4 bv0 = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + iybs + iqs) / 4]);
-        const vec4 bv1 = vec4(data_b_v4[(j*p.batch_stride_b + b_offset + iybs + iqs) / 4 + 1]);
+        const vec4 bv0 = load_b4((j*p.batch_stride_b + b_offset + iybs + iqs) / 4);
+        const vec4 bv1 = load_b4((j*p.batch_stride_b + b_offset + iybs + iqs) / 4 + 1);
 #endif
 #else
         bool OOB_y;
@@ -239,6 +284,17 @@ void compute_outputs(const uint32_t first_row, const uint32_t num_rows) {
         i++;
     }
 #if K_PER_ITER == 4
+    }
+#endif
+
+#ifdef MMV_B_PROLOGUE
+    if ((p.fusion_flags & MAT_VEC_FUSION_FLAGS_RMS_B) != 0) {
+        const float scale = inversesqrt(reduce_sumsq(tid) / float(p.ncols) + p.rms_eps);
+        [[unroll]] for (uint j = 0; j < NUM_COLS; ++j) {
+            [[unroll]] for (uint n = 0; n < NUM_ROWS; ++n) {
+                temp[j][n] *= FLOAT_TYPE(scale);
+            }
+        }
     }
 #endif
 
