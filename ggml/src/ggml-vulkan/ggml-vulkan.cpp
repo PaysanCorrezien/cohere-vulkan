@@ -924,7 +924,34 @@ static vk_command_buffer* ggml_vk_create_cmd_buffer(vk_device& device, vk_comman
     return &p.cmd_buffers[p.cmd_buffers.size()-1];
 }
 
+// Set while a graph is recorded for reuse (ggml_backend_vk_graph_compute).
+struct vk_graph_capture {
+    std::vector<vk::CommandBuffer> cbs;
+    std::vector<vk_staging_memset> memsets;
+    bool ok = true;
+};
+static thread_local vk_graph_capture * ggml_vk_tl_capture = nullptr;
+
 void ggml_vk_submit(vk_context& ctx, vk::Fence fence) {
+    if (ggml_vk_tl_capture) {
+        // Replayable only as plain command buffers: no semaphores, fences or
+        // host copies tied to this submit.
+        vk_graph_capture & cap = *ggml_vk_tl_capture;
+        // Host memsets carry their value and can be repeated; host copies read
+        // memory that may not outlive this graph.
+        if (fence || !ctx->in_memcpys.empty() || !ctx->out_memcpys.empty()) {
+            cap.ok = false;
+        }
+        cap.memsets.insert(cap.memsets.end(), ctx->memsets.begin(), ctx->memsets.end());
+        for (const auto & sequence : ctx->seqs) {
+            for (const auto & submission : sequence) {
+                if (!submission.wait_semaphores.empty() || !submission.signal_semaphores.empty()) {
+                    cap.ok = false;
+                }
+                cap.cbs.push_back(submission.buffer->buf);
+            }
+        }
+    }
     if (ctx->seqs.empty()) {
         if (fence) {
             ctx->p->q->handle->submit({}, fence);
@@ -5640,6 +5667,7 @@ vk_device ggml_vk_get_device(size_t idx) {
         device->disable_fusion = getenv("GGML_VK_DISABLE_FUSION") != nullptr;
         device->disable_attn_vec = getenv("GGML_VK_DISABLE_ATTN_VEC") != nullptr;
         device->disable_fast_readback = getenv("GGML_VK_DISABLE_FAST_READBACK") != nullptr;
+        device->disable_graph_reuse = getenv("GGML_VK_DISABLE_GRAPH_REUSE") != nullptr;
         device->disable_mmv_rms = getenv("GGML_VK_DISABLE_MMV_RMS") != nullptr;
         device->disable_mmv_glu = getenv("GGML_VK_DISABLE_MMV_GLU") != nullptr;
         device->disable_stream_k = getenv("GGML_VK_DISABLE_STREAM_K") != nullptr;
@@ -6245,6 +6273,7 @@ void ggml_vk_init(ggml_backend_vk_context * ctx, size_t idx) {
     ctx->almost_ready_fence = ctx->device->device.createFence({});
 
     ctx->compute_cmd_pool.init(ctx->device, ctx->device->compute_queue.get());
+    ctx->graph_reuse_pool.init(ctx->device, ctx->device->compute_queue.get());
     if (ctx->device->async_use_transfer_queue) {
         vk::SemaphoreTypeCreateInfo tci{ vk::SemaphoreType::eTimeline, 0 };
         vk::SemaphoreCreateInfo ci{};
@@ -6529,7 +6558,9 @@ static vk_command_buffer* ggml_vk_get_or_create_cmd_buffer(vk_device& device, vk
 static vk_submission ggml_vk_begin_submission(vk_device& device, vk_command_pool& p, bool one_time = true) {
     vk_submission s;
     s.buffer = ggml_vk_get_or_create_cmd_buffer(device, p);
-    if (one_time) {
+    if (ggml_vk_tl_capture) {
+        s.buffer->buf.begin({ vk::CommandBufferUsageFlagBits::eSimultaneousUse });
+    } else if (one_time) {
         s.buffer->buf.begin({ vk::CommandBufferUsageFlagBits::eOneTimeSubmit });
     } else {
         s.buffer->buf.begin({ vk::CommandBufferUsageFlags{} });
@@ -14246,8 +14277,8 @@ void ggml_vk_graph_cleanup(ggml_backend_vk_context * ctx) {
 
     ctx->tensor_ctxs.clear();
     ctx->gc.contexts.clear();
-    ctx->pipeline_descriptor_set_requirements = 0;
-    ctx->descriptor_set_idx = 0;
+    ctx->pipeline_descriptor_set_requirements = ctx->descriptor_set_base;
+    ctx->descriptor_set_idx = ctx->descriptor_set_base;
 }
 
 void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
@@ -14298,6 +14329,7 @@ void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
     ctx->descriptor_set_bindings.clear();
 
     ctx->compute_cmd_pool.destroy(ctx->device->device);
+    ctx->graph_reuse_pool.destroy(ctx->device->device);
     if (ctx->device->async_use_transfer_queue) {
         ctx->device->device.destroySemaphore(ctx->transfer_semaphore.s);
 
@@ -15840,6 +15872,51 @@ static int32_t find_first_set(uint32_t x) {
     return ret;
 }
 
+static uint64_t ggml_vk_graph_key(const ggml_cgraph * cgraph) {
+    uint64_t h = 1469598103934665603ULL;
+    auto mix = [&](uint64_t v) { h = (h ^ v) * 1099511628211ULL; };
+    auto mix_tensor = [&](const ggml_tensor * t) {
+        mix((uint64_t) (uintptr_t) t);
+        if (!t) {
+            return;
+        }
+        mix((uint64_t) (uintptr_t) t->data);
+        mix((uint64_t) (uintptr_t) t->buffer);
+        mix((uint64_t) t->type);
+        for (int d = 0; d < GGML_MAX_DIMS; ++d) {
+            mix((uint64_t) t->ne[d]);
+            mix((uint64_t) t->nb[d]);
+        }
+    };
+    mix((uint64_t) cgraph->n_nodes);
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        const ggml_tensor * n = cgraph->nodes[i];
+        mix_tensor(n);
+        mix((uint64_t) n->op);
+        mix((uint64_t) n->flags);
+        for (size_t k = 0; k < GGML_MAX_OP_PARAMS / sizeof(int32_t); ++k) {
+            mix((uint64_t) (uint32_t) n->op_params[k]);
+        }
+        for (int j = 0; j < GGML_MAX_SRC; ++j) {
+            mix_tensor(n->src[j]);
+        }
+    }
+    return h == 0 ? 1 : h;
+}
+
+// Drops the recorded graph. Waits for submitted work, which may still use it.
+static void ggml_vk_graph_reuse_release(ggml_backend_vk_context * ctx) {
+    ggml_vk_synchronize(ctx);
+    ggml_vk_graph_cleanup(ctx);
+    ggml_vk_command_pool_cleanup(ctx->device, ctx->graph_reuse_pool);
+    ctx->graph_reuse_cbs.clear();
+    ctx->graph_reuse_memsets.clear();
+    ctx->graph_reuse_key = 0;
+    ctx->descriptor_set_base = 0;
+    ctx->descriptor_set_idx = 0;
+    ctx->pipeline_descriptor_set_requirements = 0;
+}
+
 static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     VK_LOG_DEBUG("ggml_backend_vk_graph_compute(" << cgraph->n_nodes << " nodes)");
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
@@ -15867,6 +15944,45 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         last_node -= 1;
     }
 
+    // Replay a recorded graph, or record this one when it repeats.
+    bool record = false;
+    uint64_t key = 0;
+    if (!ctx->device->disable_graph_reuse && !vk_perf_logger_enabled && !ctx->device->serialize_submissions &&
+        ctx->compute_ctx.expired()) {
+        key = ggml_vk_graph_key(cgraph);
+        const uint64_t destroy_count = ctx->device->buffer_destroy_count.load(std::memory_order_acquire);
+        if (!ctx->graph_reuse_cbs.empty() &&
+            (key != ctx->graph_reuse_key || destroy_count != ctx->graph_reuse_destroy_count)) {
+            if (destroy_count != ctx->graph_reuse_destroy_count || key == ctx->graph_last_key) {
+                ggml_vk_graph_reuse_release(ctx);
+            }
+        }
+        if (!ctx->graph_reuse_cbs.empty() && key == ctx->graph_reuse_key) {
+            ggml_vk_submit_transfer_ctx(ctx);
+            for (const auto & mset : ctx->graph_reuse_memsets) {
+                memset(mset.dst, mset.val, mset.n);
+            }
+            std::vector<vk::SubmitInfo> sis;
+            sis.reserve(ctx->graph_reuse_cbs.size());
+            for (const vk::CommandBuffer & cb : ctx->graph_reuse_cbs) {
+                sis.push_back(vk::SubmitInfo{ 0, nullptr, nullptr, 1, &cb });
+            }
+            ctx->device->compute_queue->handle->submit(sis, {});
+            ctx->submit_pending = true;
+            ctx->graph_last_key = key;
+            if (!ctx->device->support_async) {
+                ggml_vk_synchronize(ctx);
+            }
+            return GGML_STATUS_SUCCESS;
+        }
+        record = ctx->graph_reuse_cbs.empty() && key == ctx->graph_last_key;
+        ctx->graph_last_key = key;
+        if (record) {
+            // The recording must start at descriptor set 0 with nothing in flight.
+            ggml_vk_graph_reuse_release(ctx);
+        }
+    }
+
     // Reserve tensor context space for all nodes
     ctx->tensor_ctxs.resize(cgraph->n_nodes);
 
@@ -15874,6 +15990,12 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
     int submit_node_idx = 0; // index to first node in a batch
 
     ggml_vk_submit_transfer_ctx(ctx);
+
+    vk_graph_capture capture;
+    if (record) {
+        std::swap(ctx->compute_cmd_pool, ctx->graph_reuse_pool);
+        ggml_vk_tl_capture = &capture;
+    }
 
     vk_context compute_ctx;
     if (vk_perf_logger_enabled) {
@@ -15937,7 +16059,7 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         }
     }
     // small graphs gain nothing from splitting, each submit costs CPU time
-    uint64_t flops_per_submit = ctx->last_total_flops < 1'000'000'000ULL ? 0 :
+    uint64_t flops_per_submit = record || ctx->last_total_flops < 1'000'000'000ULL ? 0 :
         std::clamp(ctx->last_total_flops / 40u, std::min<uint64_t>(100'000'000ULL, flops_cap), flops_cap);
 
     auto const submit_after = [&](int start, int end) {
@@ -16282,8 +16404,8 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         }
 
         // Signal the almost_ready fence when the graph is mostly complete (< 20% remaining)
-        bool almost_ready = (cgraph->n_nodes - i) < cgraph->n_nodes / 5;
-        bool submit = (submitted_nodes >= ctx->device->max_nodes_per_submit) ||
+        bool almost_ready = !record && (cgraph->n_nodes - i) < cgraph->n_nodes / 5;
+        bool submit = (!record && submitted_nodes >= ctx->device->max_nodes_per_submit) ||
                       (flops_per_submit != 0 && batch_flops >= flops_per_submit) ||
                       (i + ctx->num_additional_fused_ops >= last_node) ||
                       (almost_ready && !ctx->almost_ready_fence_pending);
@@ -16334,6 +16456,24 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
     }
 
     ctx->last_total_flops = total_flops;
+
+    if (record) {
+        ggml_vk_tl_capture = nullptr;
+        std::swap(ctx->compute_cmd_pool, ctx->graph_reuse_pool);
+        if (capture.ok && !capture.cbs.empty() && ctx->compute_ctx.expired()) {
+            ctx->graph_reuse_cbs = std::move(capture.cbs);
+            ctx->graph_reuse_memsets = std::move(capture.memsets);
+            ctx->graph_reuse_key = key;
+            ctx->graph_reuse_destroy_count = ctx->device->buffer_destroy_count.load(std::memory_order_acquire);
+            ctx->descriptor_set_base = ctx->descriptor_set_idx;
+        }
+        static const bool dbg = getenv("GGML_VK_GRAPH_REUSE_DEBUG") != nullptr;
+        if (dbg) {
+            GGML_LOG_INFO("ggml_vulkan: graph reuse record %s: %zu cmdbufs, %u descriptor sets, ok %d expired %d\n",
+                          ctx->graph_reuse_cbs.empty() ? "rejected" : "kept", capture.cbs.size() + ctx->graph_reuse_cbs.size(),
+                          ctx->descriptor_set_idx, (int) capture.ok, (int) ctx->compute_ctx.expired());
+        }
+    }
 
     if (vk_perf_logger_enabled) {
         // End the command buffer and submit/wait

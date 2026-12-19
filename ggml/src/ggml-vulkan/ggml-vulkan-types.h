@@ -723,6 +723,7 @@ struct vk_device_struct {
     vk::CommandPool host_barrier_pool;
     vk::CommandBuffer host_barrier_cmd;
     bool disable_fast_readback = false;
+    bool disable_graph_reuse = false;
 
     // Guards compile_pending, all_pipelines, and the dynamic pipeline maps
     // (flash_attn, fa_mask_opt, solve_tri, conv2d, etc). The actual compile
@@ -1381,8 +1382,23 @@ struct ggml_backend_vk_context {
     uint64_t descriptor_set_bindings_destroy_count {};
     uint32_t descriptor_set_idx {};
     uint32_t pipeline_descriptor_set_requirements {};
+    // Sets below this index belong to the recorded graph (graph_reuse_*) and
+    // are not handed out to other graphs.
+    uint32_t descriptor_set_base {};
 
     vk_command_pool compute_cmd_pool;
+
+    // Reuse of a recorded graph: a graph computed twice in a row with the same
+    // key is recorded once into reusable command buffers from graph_reuse_pool
+    // and replayed with one submit until its key changes or any device buffer
+    // is destroyed.
+    vk_command_pool graph_reuse_pool;
+    std::vector<vk::CommandBuffer> graph_reuse_cbs;
+    // host memsets the recorded graph's submits ran first; repeated on replay
+    std::vector<vk_staging_memset> graph_reuse_memsets;
+    uint64_t graph_reuse_key {};
+    uint64_t graph_reuse_destroy_count {};
+    uint64_t graph_last_key {};
     vk_command_pool transfer_cmd_pool;
 
     // number of additional consecutive nodes that are being fused with the
