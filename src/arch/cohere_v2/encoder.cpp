@@ -509,10 +509,15 @@ EncoderGraph build_encoder_graph(ggml_context * ctx, const Weights & w, const HP
     ggml_build_forward_expand(eg.graph, eg.enc_dec_out);
 
     if (cfg.heads) {
-        const bool lf_dump = cfg.long_form && cfg.dump_level != DumpLevel::None;
+        const bool    lf_dump = cfg.long_form && cfg.dump_level != DumpLevel::None;
         // CTC head (M _word_timestamp_logits, CohereAsrV2EncoderCTCHead: a
         // kernel-1 Conv1d) on block ctc_layer's output, all T_full frames.
-        eg.ctc_logits      = bd.linear(ctc_src, w.ctc_w, w.ctc_b);  // [n_classes, T_full]
+        ggml_tensor * ctc     = ggml_mul_mat(ctx, w.ctc_w, ctc_src);
+        if (w.ctc_w->type != GGML_TYPE_F32) {
+            // The 2B logits can exceed the F16 range even when the weights fit.
+            ggml_prec_set_acc(ctc, GGML_PREC_F32);
+        }
+        eg.ctc_logits = ggml_add(ctx, ctc, w.ctc_b);  // [n_classes, T_full]
         if (bd.keep(DumpLevel::Light) || lf_dump) {
             bd.dump(eg.ctc_logits, "ctc.logits");
         }

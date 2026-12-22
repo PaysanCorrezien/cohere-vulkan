@@ -64,7 +64,7 @@ Bucket classify_tensor(const std::string & name, int64_t ne0) {
     }
 
     // Cohere Transcribe 2.0 (cohere_v2): the word-timestamp heads, the CTC
-    // head (ts.ctc.*) and the word boundary head (ts.boundary.*), when included, stay F32
+    // head (ts.ctc.*) and the word boundary head (ts.boundary.*), default to F32
     // in every preset, conv kernels included. Cohere's handover: bf16 moves
     // the word boundaries; the CTC logits reach ~1000, where the label
     // log-probs need f32. Checked before the generic ".conv." rule.

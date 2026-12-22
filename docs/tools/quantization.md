@@ -174,14 +174,18 @@ rule. Generalizing invites false-positive bumps on Parakeet's predictor
 embedding and any future family's small auxiliary embeddings. Revisit
 when 3+ families share the same tensor pattern and the same policy.
 
-Cohere Transcribe 2 (`cohere_v2`) has two family-scoped rules:
+Cohere Transcribe 2 (`cohere_v2`) has the following family-scoped rules:
 
 - **Optional segment-only export.** Add `--no-word-timestamps` to omit both
   word-timestamp heads and set `stt.capability.word_timestamps=false`.
   AUTO then returns segment times. Explicit word or token requests return
   `TRANSCRIBE_ERR_UNSUPPORTED_TIMESTAMPS`. Use the default export to retain
   word timing.
-- **Word-timestamp heads stay F32 in every preset.** The CTC head
+- **Optional CTC storage.** `--ctc-type f16` or `--ctc-type q8_0` stores only
+  `ts.ctc.weight` in the selected type and requests F32 accumulation for its projection. The CTC bias and
+  word boundary head keep their original precision. This option and
+  `--no-word-timestamps` are mutually exclusive.
+- **Word-timestamp heads default to F32 in every preset.** The CTC head
   (`ts.ctc.*`) and the word boundary head (`ts.boundary.*`, conv kernels
   included) route into `Norm` by name prefix, before the generic `.conv.`
   rule. The CTC logits exceed the F16 range on the 2B (|x| ~77k) and a

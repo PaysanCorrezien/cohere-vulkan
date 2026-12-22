@@ -562,8 +562,12 @@ transcribe_status build_weights(ggml_context * ctx_meta, const HParams & hp, Wei
         return TRANSCRIBE_OK;
     }
 
-    // ----- timestamp heads (F32 in every preset) -----
-    GET_F32(w.ctc_w, "ts.ctc.weight", d, hp.ctc_n_classes);
+    // ----- timestamp heads -----
+    w.ctc_w = transcribe::weights::find_tensor(
+        ctx_meta, "ts.ctc.weight", { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q8_0 }, { d, hp.ctc_n_classes }, kTag);
+    if (!w.ctc_w) {
+        return TRANSCRIBE_ERR_GGUF;
+    }
     GET_F32(w.ctc_b, "ts.ctc.bias", hp.ctc_n_classes);
     GET_F32(w.wbh_enc_proj_w, "ts.boundary.enc_proj.weight", d, H);
     GET_F32(w.wbh_enc_proj_b, "ts.boundary.enc_proj.bias", H);

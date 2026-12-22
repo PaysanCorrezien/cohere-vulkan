@@ -198,7 +198,7 @@ void move_bulk_kv_last(gguf_context * ctx) {
 
 void print_usage(const char * argv0) {
     std::fprintf(stderr,
-                 "usage: %s INPUT.gguf OUTPUT.gguf --quant PRESET [--no-word-timestamps]\n"
+                 "usage: %s INPUT.gguf OUTPUT.gguf --quant PRESET [--no-word-timestamps | --ctc-type f16|q8_0]\n"
                  "\n"
                  "  --quant PRESET   one of:",
                  argv0);
@@ -217,6 +217,7 @@ int main(int argc, char ** argv) {
     const char * out_path        = nullptr;
     const char * quant           = nullptr;
     bool         omit_word_heads = false;
+    ggml_type    ctc_type        = GGML_TYPE_F32;
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -228,6 +229,16 @@ int main(int argc, char ** argv) {
             quant = argv[++i];
         } else if (a == "--no-word-timestamps") {
             omit_word_heads = true;
+        } else if (a == "--ctc-type" && i + 1 < argc) {
+            const std::string type = argv[++i];
+            if (type == "f16") {
+                ctc_type = GGML_TYPE_F16;
+            } else if (type == "q8_0") {
+                ctc_type = GGML_TYPE_Q8_0;
+            } else {
+                print_usage(argv[0]);
+                return 2;
+            }
         } else if (a == "-h" || a == "--help") {
             print_usage(argv[0]);
             return 0;
@@ -241,7 +252,8 @@ int main(int argc, char ** argv) {
             return 2;
         }
     }
-    if (in_path == nullptr || out_path == nullptr || quant == nullptr) {
+    if (in_path == nullptr || out_path == nullptr || quant == nullptr ||
+        (ctc_type != GGML_TYPE_F32 && omit_word_heads)) {
         print_usage(argv[0]);
         return 2;
     }
@@ -282,8 +294,8 @@ int main(int argc, char ** argv) {
     }
     std::printf("architecture: %s\n", arch.empty() ? "(unknown)" : arch.c_str());
 
-    if (omit_word_heads && arch != "cohere_v2") {
-        std::fprintf(stderr, "--no-word-timestamps requires a cohere_v2 model\n");
+    if ((omit_word_heads || ctc_type != GGML_TYPE_F32) && arch != "cohere_v2") {
+        std::fprintf(stderr, "timestamp head options require a cohere_v2 model\n");
         ggml_free(ctx_in);
         gguf_free(gguf_in);
         return 2;
@@ -330,6 +342,9 @@ int main(int argc, char ** argv) {
             continue;
         }
         ggml_type dst_type = resolve_target_type(*preset, name, t->ne[0], arch);
+        if (ctc_type != GGML_TYPE_F32 && name == "ts.ctc.weight") {
+            dst_type = ctc_type;
+        }
         // cohere-vulkan experiment: TRANSCRIBE_QUANT_DEC_TYPE=<ggml type name> re-types the
         // decoder's quantized matrices ("dec." tensors the preset already quantizes), so the
         // encoder keeps the preset's type while the bandwidth-bound decoder reads fewer bytes.
