@@ -422,27 +422,10 @@ std::vector<ggml_tensor **> Weights::all_slots() {
         }
     }
     add(dec_final_norm);
-    add(ctc_w);
-    add(ctc_b);
-    add(wbh_enc_proj_w);
-    add(wbh_enc_proj_b);
-    add(wbh_subframe);
-    add(wbh_mel_proj_w);
-    add(wbh_mel_proj_b);
-    for (auto & b : wbh_blocks) {
-        add(b.norm_w);
-        add(b.norm_b);
-        add(b.conv_w);
-        add(b.conv_b);
-        add(b.pw_w);
-        add(b.pw_b);
-    }
-    add(wbh_cls_w);
-    add(wbh_cls_b);
     return s;
 }
 
-transcribe_status build_weights(ggml_context * ctx_meta, const HParams & hp, Weights & w, bool word_timestamps) {
+transcribe_status build_weights(ggml_context * ctx_meta, const HParams & hp, Weights & w) {
     if (ctx_meta == nullptr) {
         return TRANSCRIBE_ERR_INVALID_ARG;
     }
@@ -458,7 +441,6 @@ transcribe_status build_weights(ggml_context * ctx_meta, const HParams & hp, Wei
     const int64_t dhd  = hp.dec_head_dim;
     const int64_t dff  = hp.dec_d_ff;
     const int64_t V    = hp.vocab_size;
-    const int64_t H    = hp.wbh_hidden;
     int64_t       freq = hp.n_mels;
     for (int s = 0; s < hp.sub_n_stages; ++s) {
         freq = (freq + 2 * ((k - 1) / 2) - k) / hp.sub_stride + 1;
@@ -558,12 +540,13 @@ transcribe_status build_weights(ggml_context * ctx_meta, const HParams & hp, Wei
     }
     GET_F32(w.dec_final_norm, "dec.final_norm.weight", D);
 
-    if (!word_timestamps) {
-        return TRANSCRIBE_OK;
-    }
+    return TRANSCRIBE_OK;
+}
 
-    // ----- timestamp heads -----
-    w.ctc_w = transcribe::weights::find_tensor(
+transcribe_status build_timestamp_weights(ggml_context * ctx_meta, const HParams & hp, TimestampWeights & w) {
+    const int64_t d = hp.enc_d_model;
+    const int64_t H = hp.wbh_hidden;
+    w.ctc_w         = transcribe::weights::find_tensor(
         ctx_meta, "ts.ctc.weight", { GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q8_0 }, { d, hp.ctc_n_classes }, kTag);
     if (!w.ctc_w) {
         return TRANSCRIBE_ERR_GGUF;

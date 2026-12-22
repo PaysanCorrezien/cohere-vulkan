@@ -210,16 +210,7 @@ struct BoundaryBlock {
     ggml_tensor * pw_b   = nullptr;
 };
 
-struct Weights {
-    PreEncode             pre_encode;
-    std::vector<EncBlock> blocks;
-    ggml_tensor *         enc_final_norm = nullptr;
-
-    ggml_tensor *         enc_dec_proj = nullptr;  // [d_enc, D]
-    ggml_tensor *         dec_embed    = nullptr;  // [D, vocab] (tied LM head)
-    std::vector<DecBlock> dec_blocks;
-    ggml_tensor *         dec_final_norm = nullptr;
-
+struct TimestampWeights {
     // Word-timestamp CTC head (on the output of block ctc_layer).
     ggml_tensor * ctc_w = nullptr;  // [d_enc, n_classes]
     ggml_tensor * ctc_b = nullptr;
@@ -233,12 +224,26 @@ struct Weights {
     std::vector<BoundaryBlock> wbh_blocks;
     ggml_tensor *              wbh_cls_w = nullptr;  // [H, 2]
     ggml_tensor *              wbh_cls_b = nullptr;
+};
 
-    // Every weight slot, for the load-time BF16/F16 -> F32 promotion.
+struct Weights {
+    PreEncode             pre_encode;
+    std::vector<EncBlock> blocks;
+    ggml_tensor *         enc_final_norm = nullptr;
+
+    ggml_tensor *         enc_dec_proj = nullptr;  // [d_enc, D]
+    ggml_tensor *         dec_embed    = nullptr;  // [D, vocab] (tied LM head)
+    std::vector<DecBlock> dec_blocks;
+    ggml_tensor *         dec_final_norm = nullptr;
+
+    TimestampWeights heads;
+
+    // Eager weight slots, for the load-time BF16/F16 -> F32 promotion.
     std::vector<ggml_tensor **> all_slots();
 };
 
-transcribe_status build_weights(ggml_context * ctx_meta, const HParams & hp, Weights & w, bool word_timestamps);
+transcribe_status build_weights(ggml_context * ctx_meta, const HParams & hp, Weights & w);
+transcribe_status build_timestamp_weights(ggml_context * ctx_meta, const HParams & hp, TimestampWeights & w);
 
 // Merges a nano-dora-v1 adapter (safetensors) into the loaded encoder
 // projections in place, before the load-time packs (adapter.cpp).

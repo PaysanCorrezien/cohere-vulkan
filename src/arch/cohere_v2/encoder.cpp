@@ -512,12 +512,12 @@ EncoderGraph build_encoder_graph(ggml_context * ctx, const Weights & w, const HP
         const bool    lf_dump = cfg.long_form && cfg.dump_level != DumpLevel::None;
         // CTC head (M _word_timestamp_logits, CohereAsrV2EncoderCTCHead: a
         // kernel-1 Conv1d) on block ctc_layer's output, all T_full frames.
-        ggml_tensor * ctc     = ggml_mul_mat(ctx, w.ctc_w, ctc_src);
-        if (w.ctc_w->type != GGML_TYPE_F32) {
+        ggml_tensor * ctc     = ggml_mul_mat(ctx, w.heads.ctc_w, ctc_src);
+        if (w.heads.ctc_w->type != GGML_TYPE_F32) {
             // The 2B logits can exceed the F16 range even when the weights fit.
             ggml_prec_set_acc(ctc, GGML_PREC_F32);
         }
-        eg.ctc_logits = ggml_add(ctx, ctc, w.ctc_b);  // [n_classes, T_full]
+        eg.ctc_logits = ggml_add(ctx, ctc, w.heads.ctc_b);  // [n_classes, T_full]
         if (bd.keep(DumpLevel::Light) || lf_dump) {
             bd.dump(eg.ctc_logits, "ctc.logits");
         }
@@ -530,14 +530,14 @@ EncoderGraph build_encoder_graph(ggml_context * ctx, const Weights & w, const HP
         const int     H  = hp.wbh_hidden;
         const int     S  = hp.sub_factor;
         ggml_tensor * e  = ggml_view_2d(ctx, wbh_src, d, t_valid, wbh_src->nb[1], 0);
-        ggml_tensor * ep = bd.linear(e, w.wbh_enc_proj_w, w.wbh_enc_proj_b);  // [H, T_valid]
+        ggml_tensor * ep = bd.linear(e, w.heads.wbh_enc_proj_w, w.heads.wbh_enc_proj_b);  // [H, T_valid]
         if (bd.keep(DumpLevel::Full)) {
             bd.dump(ep, "wbh.enc_proj");
         }
         // proj[:, :, None] + subframe_embeddings -> flatten(1, 2) -> [:L]
         // (8 * T_valid >= L always, so the pad branch never applies).
         ggml_tensor * hs = ggml_repeat_4d(ctx, ggml_reshape_3d(ctx, ep, H, 1, t_valid), H, S, t_valid, 1);
-        hs               = ggml_add(ctx, hs, w.wbh_subframe);
+        hs               = ggml_add(ctx, hs, w.heads.wbh_subframe);
         hs               = ggml_reshape_2d(ctx, hs, H, static_cast<int64_t>(S) * t_valid);
         if (static_cast<int64_t>(S) * t_valid > L) {
             hs = ggml_view_2d(ctx, hs, H, L, hs->nb[1], 0);
@@ -548,20 +548,20 @@ EncoderGraph build_encoder_graph(ggml_context * ctx, const Weights & w, const HP
             ggml_tensor * mel_c = ggml_cont(
                 ctx,
                 ggml_transpose(ctx, ggml_view_2d(ctx, eg.mel_in, L, hp.n_mels, eg.mel_in->nb[1], 0)));  // [n_mels, L]
-            mp = conv1d_taps(ctx, w.wbh_mel_proj_w, mel_c, (hp.wbh_mel_kernel - 1) / 2, 1);             // [H, L]
+            mp = conv1d_taps(ctx, w.heads.wbh_mel_proj_w, mel_c, (hp.wbh_mel_kernel - 1) / 2, 1);       // [H, L]
         } else {
             ggml_tensor * mel_l = ggml_cont(ctx, ggml_view_2d(ctx, eg.mel_in, L, hp.n_mels, eg.mel_in->nb[1], 0));
-            mp = conf::conv_1d_f32(ctx, w.wbh_mel_proj_w, ggml_reshape_3d(ctx, mel_l, L, hp.n_mels, 1), 1,
+            mp = conf::conv_1d_f32(ctx, w.heads.wbh_mel_proj_w, ggml_reshape_3d(ctx, mel_l, L, hp.n_mels, 1), 1,
                                    (hp.wbh_mel_kernel - 1) / 2, 1);                    // [L, H, 1]
             mp = ggml_cont(ctx, ggml_transpose(ctx, ggml_reshape_2d(ctx, mp, L, H)));  // [H, L]
         }
-        mp = ggml_add(ctx, mp, w.wbh_mel_proj_b);
+        mp = ggml_add(ctx, mp, w.heads.wbh_mel_proj_b);
         if (bd.keep(DumpLevel::Full)) {
             bd.dump(mp, "wbh.mel_proj");
         }
         ggml_tensor * hx = ggml_add(ctx, hs, mp);  // [H, L]
-        for (size_t j = 0; j < w.wbh_blocks.size(); ++j) {
-            const BoundaryBlock & bb  = w.wbh_blocks[j];
+        for (size_t j = 0; j < w.heads.wbh_blocks.size(); ++j) {
+            const BoundaryBlock & bb  = w.heads.wbh_blocks[j];
             const int             dil = hp.wbh_dilations[j];
             // GroupNorm(1, H): normalize over all H * L values, then affine.
             // ggml_group_norm (one group spanning ne0 x ne1) accumulates the
@@ -608,7 +608,7 @@ EncoderGraph build_encoder_graph(ggml_context * ctx, const Weights & w, const HP
                 bd.dump(hx, "wbh.block." + std::to_string(j) + ".out");
             }
         }
-        eg.wbh_logits = bd.linear(hx, w.wbh_cls_w, w.wbh_cls_b);  // [2, L]
+        eg.wbh_logits = bd.linear(hx, w.heads.wbh_cls_w, w.heads.wbh_cls_b);  // [2, L]
         if (bd.keep(DumpLevel::Light) || lf_dump) {
             bd.dump(eg.wbh_logits, "wbh.logits");
         }

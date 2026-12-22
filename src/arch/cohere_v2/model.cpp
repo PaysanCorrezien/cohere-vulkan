@@ -26,6 +26,7 @@
 #include "transcribe-log.h"
 #include "transcribe-mel.h"
 #include "transcribe-meta.h"
+#include "transcribe-path.h"
 #include "weights.h"
 
 #include <algorithm>
@@ -75,6 +76,7 @@ CohereV2Model::~CohereV2Model() {
         ggml_free(ctx_meta);
         ctx_meta = nullptr;
     }
+    heads.reset();
     weight_storage.reset();
     for (auto it = plan.scheduler_list.rbegin(); it != plan.scheduler_list.rend(); ++it) {
         safe_backend_free(*it);
@@ -374,6 +376,7 @@ transcribe_status load_header(Loader &                             loader,
         st != TRANSCRIBE_OK) {
         return st;
     }
+    m->token_as_word = word_timestamps;
     if (!word_timestamps) {
         m->caps.max_timestamp_kind = TRANSCRIBE_TIMESTAMPS_SEGMENT;
     }
@@ -399,6 +402,62 @@ transcribe_status load_header(Loader &                             loader,
     // piece's transcript; reaching it is reported as OUTPUT_TRUNCATED.
 
     *out_model = m.release();
+    return TRANSCRIBE_OK;
+}
+
+// ggml allocates every tensor in a context. Partition the metadata before
+// allocation so ordinary transcription never reserves space for the heads.
+static ggml_context * select_weights(ggml_context * all, bool heads) {
+    size_t count = 0;
+    for (auto * t = ggml_get_first_tensor(all); t; t = ggml_get_next_tensor(all, t)) {
+        if ((std::strncmp(t->name, "ts.", 3) == 0) == heads) {
+            ++count;
+        }
+    }
+    if (count == 0) {
+        return nullptr;
+    }
+    ggml_context * ctx = ggml_init({ count * ggml_tensor_overhead(), nullptr, true });
+    if (ctx) {
+        for (auto * t = ggml_get_first_tensor(all); t; t = ggml_get_next_tensor(all, t)) {
+            if ((std::strncmp(t->name, "ts.", 3) == 0) == heads) {
+                ggml_set_name(ggml_dup_tensor(ctx, t), t->name);
+            }
+        }
+    }
+    return ctx;
+}
+
+static transcribe_status ensure_timestamp_heads(CohereV2Model & m) {
+    if (m.heads) {
+        return TRANSCRIBE_OK;
+    }
+    if (!path_is_present(m.model_path.c_str())) {
+        return TRANSCRIBE_ERR_FILE_NOT_FOUND;
+    }
+    ggml_context *                                      meta = nullptr;
+    std::unique_ptr<gguf_context, decltype(&gguf_free)> file(gguf_init_from_file(m.model_path.c_str(), { true, &meta }),
+                                                             gguf_free);
+    std::unique_ptr<ggml_context, decltype(&ggml_free)> all(meta, ggml_free);
+    if (!file || !all) {
+        return TRANSCRIBE_ERR_GGUF;
+    }
+    auto heads = std::make_unique<TimestampStorage>();
+    heads->ctx.reset(select_weights(all.get(), true));
+    TimestampWeights weights;
+    if (!heads->ctx || build_timestamp_weights(heads->ctx.get(), m.hparams, weights) != TRANSCRIBE_OK) {
+        return TRANSCRIBE_ERR_GGUF;
+    }
+    transcribe_model_load_params params{};
+    transcribe_model_load_params_init(&params);
+    params.no_mmap = m.no_mmap;
+    if (const auto st = load_common::load_weights(m.model_path, file.get(), heads->ctx.get(), m.plan, &params, kTag,
+                                                  heads->storage);
+        st != TRANSCRIBE_OK) {
+        return st;
+    }
+    m.weights.heads = std::move(weights);
+    m.heads         = std::move(heads);
     return TRANSCRIBE_OK;
 }
 
@@ -433,23 +492,28 @@ transcribe_status load_weights(Loader & loader, const transcribe_model_load_para
         m->mel.emplace(cfg);
     }
 
-    gguf_init_params gp{};
-    gp.no_alloc              = true;
-    gp.ctx                   = &m->ctx_meta;
-    gguf_context * gguf_data = gguf_init_from_file(loader.path().c_str(), gp);
-    if (gguf_data == nullptr) {
+    m->model_path = std::filesystem::absolute(path_from_utf8(loader.path())).u8string();
+    m->no_mmap    = params && params->no_mmap;
+    ggml_context *                                      meta = nullptr;
+    std::unique_ptr<gguf_context, decltype(&gguf_free)> gguf_data(
+        gguf_init_from_file(loader.path().c_str(), { true, &meta }), gguf_free);
+    std::unique_ptr<ggml_context, decltype(&ggml_free)> all(meta, ggml_free);
+    if (!gguf_data || !all) {
         return TRANSCRIBE_ERR_GGUF;
     }
-    if (const auto st = build_weights(m->ctx_meta, m->hparams, m->weights,
-                                      m->caps.max_timestamp_kind == TRANSCRIBE_TIMESTAMPS_WORD);
-        st != TRANSCRIBE_OK) {
-        gguf_free(gguf_data);
+    if (m->caps.max_timestamp_kind == TRANSCRIBE_TIMESTAMPS_WORD) {
+        TimestampWeights check;
+        if (const auto st = build_timestamp_weights(meta, m->hparams, check); st != TRANSCRIBE_OK) {
+            return st;
+        }
+    }
+    m->ctx_meta = select_weights(meta, false);
+    if (const auto st = build_weights(m->ctx_meta, m->hparams, m->weights); st != TRANSCRIBE_OK) {
         return st;
     }
     const transcribe_backend_request req = (params != nullptr) ? params->backend : TRANSCRIBE_BACKEND_AUTO;
     if (const auto st = load_common::init_backends(req, (params != nullptr) ? params->device : nullptr, kTag, m->plan);
         st != TRANSCRIBE_OK) {
-        gguf_free(gguf_data);
         return st;
     }
     m->backend         = ggml_backend_name(m->plan.primary);
@@ -466,13 +530,11 @@ transcribe_status load_weights(Loader & loader, const transcribe_model_load_para
         owned_params.no_mmap = true;
         params               = &owned_params;
     }
-    if (const auto st =
-            load_common::load_weights(loader.path(), gguf_data, m->ctx_meta, m->plan, params, kTag, m->weight_storage);
+    if (const auto st = load_common::load_weights(loader.path(), gguf_data.get(), m->ctx_meta, m->plan, params, kTag,
+                                                  m->weight_storage);
         st != TRANSCRIBE_OK) {
-        gguf_free(gguf_data);
         return st;
     }
-    gguf_free(gguf_data);
     if (adapter != nullptr && adapter[0] != '\0') {
         if (const auto st = merge_dora_adapter(m->weights, adapter, loader.path()); st != TRANSCRIBE_OK) {
             return st;
@@ -595,10 +657,12 @@ transcribe_status make_run_config(CohereV2Session *             s,
         rc.prompt.push_back(lang_id);
     }
 
-    // AUTO resolves to the finest supported kind.
+    // Piece spans are available without running the word alignment heads.
     const transcribe_timestamp_kind req = params != nullptr ? params->timestamps : TRANSCRIBE_TIMESTAMPS_AUTO;
-    rc.ts_kind =
-        (req == TRANSCRIBE_TIMESTAMPS_AUTO || req == TRANSCRIBE_TIMESTAMPS_TOKEN) ? m->caps.max_timestamp_kind : req;
+    rc.ts_kind                          = req == TRANSCRIBE_TIMESTAMPS_AUTO ? TRANSCRIBE_TIMESTAMPS_SEGMENT : req;
+    if (req == TRANSCRIBE_TIMESTAMPS_TOKEN) {
+        rc.ts_kind = TRANSCRIBE_TIMESTAMPS_WORD;
+    }
     rc.dump = resolve_dump_level();
 
     // Sequence cap: generation_config.max_length (prompt included); the
@@ -787,6 +851,11 @@ transcribe_status encode_piece(CohereV2Session *     s,
     EncoderConfig cfg;
     cfg.n_mel_frames = T_mel;
     cfg.n_mel_valid  = out.n_mel_valid;
+    if (opt.heads) {
+        if (const auto st = ensure_timestamp_heads(*m); st != TRANSCRIBE_OK) {
+            return st;
+        }
+    }
     cfg.heads        = opt.heads;
     cfg.dump_level   = opt.dump;
     cfg.long_form    = opt.long_form;
@@ -1366,8 +1435,8 @@ transcribe_status transcribe_one(CohereV2Session * s,
         }
         Encoded       enc;
         EncodeOptions eo;
-        eo.heads         = rc.want_words() ||
-                           (m->weights.ctc_w != nullptr && dump >= (long_form ? DumpLevel::Decoder : DumpLevel::Light));
+        eo.heads             = rc.want_words() || (m->caps.max_timestamp_kind == TRANSCRIBE_TIMESTAMPS_WORD &&
+                                                   dump >= (long_form ? DumpLevel::Decoder : DumpLevel::Light));
         eo.dump          = dump;
         eo.long_form     = long_form;
         eo.parity_suffix = (!long_form && dump != DumpLevel::None) ? "" : nullptr;
@@ -1464,6 +1533,7 @@ transcribe_status run(transcribe_session *          session,
     if (s->poll_abort()) {
         return TRANSCRIBE_ERR_ABORTED;
     }
+    std::lock_guard<std::mutex> lock(m->compute_mutex);
     transcribe::debug::init();
     RunConfig rc;
     if (const auto st = make_run_config(s, m, params, rc); st != TRANSCRIBE_OK) {
@@ -1494,6 +1564,7 @@ transcribe_status run_batch(transcribe_session *          session,
     if (m == nullptr || m->plan.scheduler_list.empty() || !m->mel.has_value()) {
         return TRANSCRIBE_ERR_INVALID_ARG;
     }
+    std::lock_guard<std::mutex> lock(m->compute_mutex);
     transcribe::debug::init();
     RunConfig rc;
     if (const auto st = make_run_config(s, m, params, rc); st != TRANSCRIBE_OK) {

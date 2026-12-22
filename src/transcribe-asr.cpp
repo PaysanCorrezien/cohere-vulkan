@@ -129,7 +129,8 @@ transcribe_status validate_run_params_common(const transcribe_session * session,
     if (params->timestamps != TRANSCRIBE_TIMESTAMPS_AUTO) {
         const int req_rank = timestamp_rank(params->timestamps);
         const int max_rank = timestamp_rank(session->model->caps.max_timestamp_kind);
-        if (req_rank > max_rank) {
+        if (req_rank > max_rank &&
+            !(session->model->token_as_word && params->timestamps == TRANSCRIBE_TIMESTAMPS_TOKEN)) {
             return TRANSCRIBE_ERR_UNSUPPORTED_TIMESTAMPS;
         }
     }

@@ -484,14 +484,15 @@ typedef enum {
 } transcribe_task;
 
 /*
- * Timestamp policy: transcribe_run_params_init() requests AUTO, the richest
- * supported output. AUTO requests the richest granularity compatible with the model and
+ * Timestamp policy: transcribe_run_params_init() requests AUTO. The family
+ * chooses a default compatible with the model and
  * the other selected run tasks (for example, a prompt-selected diarization
  * task may not compose with the model's separate timestamp task).
  * The dispatcher never rejects AUTO, and the per-family run() handler
- * resolves it to the finest granularity the model can actually
- * produce when it assembles the result. A non-AUTO request is treated
- * as a ceiling: if the request is finer than the model's max,
+ * resolves it when assembling the result. Cohere v2 defaults to SEGMENT
+ * and loads word timing heads on the first WORD request. TOKEN is an
+ * alias for WORD on this family when word timing is available. Otherwise,
+ * if a non-AUTO request is finer than the model's maximum,
  * transcribe_run returns TRANSCRIBE_ERR_UNSUPPORTED_TIMESTAMPS. If the
  * request is coarser-or-equal, the family handler emits only that
  * granularity and any finer per-run data is elided. The actual
@@ -1337,7 +1338,8 @@ TRANSCRIBE_API void transcribe_run_params_init(struct transcribe_run_params * pa
  * whose timestamps field is finer than this value. AUTO is not
  * validated against this field: the dispatcher passes AUTO through
  * unconditionally and the per-family run() handler resolves AUTO
- * to its own max_timestamp_kind when it assembles the result.
+ * to its own default when it assembles the result. Cohere v2 accepts
+ * TOKEN as an alias for WORD when its maximum is WORD.
  */
 /*
  * Capabilities are split by character, not by size:
