@@ -442,7 +442,7 @@ std::vector<ggml_tensor **> Weights::all_slots() {
     return s;
 }
 
-transcribe_status build_weights(ggml_context * ctx_meta, const HParams & hp, Weights & w) {
+transcribe_status build_weights(ggml_context * ctx_meta, const HParams & hp, Weights & w, bool word_timestamps) {
     if (ctx_meta == nullptr) {
         return TRANSCRIBE_ERR_INVALID_ARG;
     }
@@ -557,6 +557,10 @@ transcribe_status build_weights(ggml_context * ctx_meta, const HParams & hp, Wei
         GET_LIN(b.ff_down_w, lname("dec.blocks.%d.ffn.down_proj.weight", i), dff, D);
     }
     GET_F32(w.dec_final_norm, "dec.final_norm.weight", D);
+
+    if (!word_timestamps) {
+        return TRANSCRIBE_OK;
+    }
 
     // ----- timestamp heads (F32 in every preset) -----
     GET_F32(w.ctc_w, "ts.ctc.weight", d, hp.ctc_n_classes);

@@ -176,6 +176,11 @@ when 3+ families share the same tensor pattern and the same policy.
 
 Cohere Transcribe 2 (`cohere_v2`) has two family-scoped rules:
 
+- **Optional segment-only export.** Add `--no-word-timestamps` to omit both
+  word-timestamp heads and set `stt.capability.word_timestamps=false`.
+  AUTO then returns segment times. Explicit word or token requests return
+  `TRANSCRIBE_ERR_UNSUPPORTED_TIMESTAMPS`. Use the default export to retain
+  word timing.
 - **Word-timestamp heads stay F32 in every preset.** The CTC head
   (`ts.ctc.*`) and the word boundary head (`ts.boundary.*`, conv kernels
   included) route into `Norm` by name prefix, before the generic `.conv.`

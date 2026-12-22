@@ -238,7 +238,7 @@ struct Weights {
     std::vector<ggml_tensor **> all_slots();
 };
 
-transcribe_status build_weights(ggml_context * ctx_meta, const HParams & hp, Weights & w);
+transcribe_status build_weights(ggml_context * ctx_meta, const HParams & hp, Weights & w, bool word_timestamps);
 
 // Merges a nano-dora-v1 adapter (safetensors) into the loaded encoder
 // projections in place, before the load-time packs (adapter.cpp).

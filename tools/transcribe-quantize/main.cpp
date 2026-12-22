@@ -198,7 +198,7 @@ void move_bulk_kv_last(gguf_context * ctx) {
 
 void print_usage(const char * argv0) {
     std::fprintf(stderr,
-                 "usage: %s INPUT.gguf OUTPUT.gguf --quant PRESET\n"
+                 "usage: %s INPUT.gguf OUTPUT.gguf --quant PRESET [--no-word-timestamps]\n"
                  "\n"
                  "  --quant PRESET   one of:",
                  argv0);
@@ -213,9 +213,10 @@ void print_usage(const char * argv0) {
 }  // namespace
 
 int main(int argc, char ** argv) {
-    const char * in_path  = nullptr;
-    const char * out_path = nullptr;
-    const char * quant    = nullptr;
+    const char * in_path         = nullptr;
+    const char * out_path        = nullptr;
+    const char * quant           = nullptr;
+    bool         omit_word_heads = false;
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -225,6 +226,8 @@ int main(int argc, char ** argv) {
                 return 2;
             }
             quant = argv[++i];
+        } else if (a == "--no-word-timestamps") {
+            omit_word_heads = true;
         } else if (a == "-h" || a == "--help") {
             print_usage(argv[0]);
             return 0;
@@ -279,6 +282,13 @@ int main(int argc, char ** argv) {
     }
     std::printf("architecture: %s\n", arch.empty() ? "(unknown)" : arch.c_str());
 
+    if (omit_word_heads && arch != "cohere_v2") {
+        std::fprintf(stderr, "--no-word-timestamps requires a cohere_v2 model\n");
+        ggml_free(ctx_in);
+        gguf_free(gguf_in);
+        return 2;
+    }
+
     // Plan: per-tensor target type + total output buffer size.
     //
     // We need a fresh ggml_context for the output tensors that owns
@@ -313,7 +323,12 @@ int main(int argc, char ** argv) {
             gguf_free(gguf_in);
             return 1;
         }
+        in_stats[t->type].n_tensors += 1;
+        in_stats[t->type].bytes += (int64_t) ggml_nbytes(t);
         const std::string name(t->name);
+        if (omit_word_heads && (name.rfind("ts.ctc.", 0) == 0 || name.rfind("ts.boundary.", 0) == 0)) {
+            continue;
+        }
         ggml_type dst_type = resolve_target_type(*preset, name, t->ne[0], arch);
         // cohere-vulkan experiment: TRANSCRIBE_QUANT_DEC_TYPE=<ggml type name> re-types the
         // decoder's quantized matrices ("dec." tensors the preset already quantizes), so the
@@ -348,8 +363,6 @@ int main(int argc, char ** argv) {
         // 32-byte boundary inside the output context buffer.
         total_data_bytes = (total_data_bytes + 31) & ~size_t{ 31 };
 
-        in_stats[t->type].n_tensors += 1;
-        in_stats[t->type].bytes += (int64_t) ggml_nbytes(t);
         out_stats[dst_type].n_tensors += 1;
         out_stats[dst_type].bytes += (int64_t) nb;
     }
@@ -393,6 +406,9 @@ int main(int argc, char ** argv) {
     // tokenizer.*, stt.parakeet.*, stt.frontend.*, stt.capability.*,
     // and the existing general.file_type if present.
     gguf_set_kv(gguf_out, gguf_in);
+    if (omit_word_heads) {
+        gguf_set_val_bool(gguf_out, "stt.capability.word_timestamps", false);
+    }
 
     // Override general.file_type with the new preset's tag. The C++
     // loader doesn't read this today, but downstream tools like

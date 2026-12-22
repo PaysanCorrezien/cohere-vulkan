@@ -368,6 +368,15 @@ transcribe_status load_header(Loader &                             loader,
     if (const auto st = read_capability_kv(loader.gguf(), m->caps); st != TRANSCRIBE_OK) {
         return st;
     }
+    bool word_timestamps = true;
+    if (const auto st =
+            read_optional_bool_kv(loader.gguf(), "stt.capability.word_timestamps", kTag, true, word_timestamps);
+        st != TRANSCRIBE_OK) {
+        return st;
+    }
+    if (!word_timestamps) {
+        m->caps.max_timestamp_kind = TRANSCRIBE_TIMESTAMPS_SEGMENT;
+    }
     if (const auto st = read_languages_kv(loader.gguf(), *m); st != TRANSCRIBE_OK) {
         return st;
     }
@@ -431,7 +440,9 @@ transcribe_status load_weights(Loader & loader, const transcribe_model_load_para
     if (gguf_data == nullptr) {
         return TRANSCRIBE_ERR_GGUF;
     }
-    if (const auto st = build_weights(m->ctx_meta, m->hparams, m->weights); st != TRANSCRIBE_OK) {
+    if (const auto st = build_weights(m->ctx_meta, m->hparams, m->weights,
+                                      m->caps.max_timestamp_kind == TRANSCRIBE_TIMESTAMPS_WORD);
+        st != TRANSCRIBE_OK) {
         gguf_free(gguf_data);
         return st;
     }
@@ -584,10 +595,10 @@ transcribe_status make_run_config(CohereV2Session *             s,
         rc.prompt.push_back(lang_id);
     }
 
-    // AUTO resolves to the finest supported kind (WORD).
+    // AUTO resolves to the finest supported kind.
     const transcribe_timestamp_kind req = params != nullptr ? params->timestamps : TRANSCRIBE_TIMESTAMPS_AUTO;
     rc.ts_kind =
-        (req == TRANSCRIBE_TIMESTAMPS_AUTO || req == TRANSCRIBE_TIMESTAMPS_TOKEN) ? TRANSCRIBE_TIMESTAMPS_WORD : req;
+        (req == TRANSCRIBE_TIMESTAMPS_AUTO || req == TRANSCRIBE_TIMESTAMPS_TOKEN) ? m->caps.max_timestamp_kind : req;
     rc.dump = resolve_dump_level();
 
     // Sequence cap: generation_config.max_length (prompt included); the
@@ -1355,10 +1366,11 @@ transcribe_status transcribe_one(CohereV2Session * s,
         }
         Encoded       enc;
         EncodeOptions eo;
-        eo.heads             = rc.want_words() || (dump >= (long_form ? DumpLevel::Decoder : DumpLevel::Light));
-        eo.dump              = dump;
-        eo.long_form         = long_form;
-        eo.parity_suffix     = (!long_form && dump != DumpLevel::None) ? "" : nullptr;
+        eo.heads         = rc.want_words() ||
+                           (m->weights.ctc_w != nullptr && dump >= (long_form ? DumpLevel::Decoder : DumpLevel::Light));
+        eo.dump          = dump;
+        eo.long_form     = long_form;
+        eo.parity_suffix = (!long_form && dump != DumpLevel::None) ? "" : nullptr;
         transcribe_status st = encode_piece(s, m, pcm + sp.start, sp.end - sp.start, eo, enc);
         if (st == TRANSCRIBE_ERR_INVALID_ARG && long_form && pieces.size() > 0) {
             // A trailing sliver shorter than two mel frames: nothing to
