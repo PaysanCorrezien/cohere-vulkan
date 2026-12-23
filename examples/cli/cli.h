@@ -73,6 +73,8 @@ struct cli_args {
     bool diarize     = true;
     bool diarize_set = false;
 
+    bool disable_token_probs = false;
+
     // Transcript style (cohere_v2). DEFAULT = the model's default
     // (verbatim for cohere_v2). --style verbatim|clean sets this; other
     // families ignore it with a WARN.

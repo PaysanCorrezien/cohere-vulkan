@@ -73,6 +73,8 @@ struct DecodeOptions {
     // rows past n_past are masked, so only the reduction length changes.
     int  static_window = 0;
 
+    bool token_probs = false;
+
     // static_kv graphs: chain this many greedy steps in one graph (Metal
     // only, see model.cpp). Step j embeds step j - 1's argmax on the device,
     // runs at position n_past + j and writes its cache row; each step is the
@@ -101,6 +103,7 @@ struct DecodeGraph {
     std::vector<ggml_tensor *> k_idx, v_idx, kv_mask;
     // Every step's argmax ([B] i32 each; the last one is `argmax`).
     std::vector<ggml_tensor *> step_argmax;
+    std::vector<ggml_tensor *> step_logprobs;  // [B] f32, final prompt row only during prefill
 
     std::vector<std::pair<std::string, ggml_tensor *>> dumps;
 };

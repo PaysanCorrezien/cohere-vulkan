@@ -4,6 +4,7 @@
 
 #include "cli.h"
 #include "transcribe.h"
+#include "transcribe/cohere_v2.h"
 #include "transcribe/parakeet.h"
 #include "transcribe/voxtral_realtime.h"
 #include "transcribe/whisper.h"
@@ -334,6 +335,13 @@ int run_asr_batch(const cli_args & args, std::ofstream * output) {
         rp.diarize = args.diarize ? TRANSCRIBE_DIARIZE_MODE_ON : TRANSCRIBE_DIARIZE_MODE_OFF;
     }
     rp.transcript_style = args.transcript_style;
+    transcribe_cohere_v2_run_ext cohere;
+    if (args.disable_token_probs &&
+        transcribe_model_accepts_ext_kind(model, TRANSCRIBE_EXT_SLOT_RUN, TRANSCRIBE_EXT_KIND_COHERE_V2_RUN)) {
+        transcribe_cohere_v2_run_ext_init(&cohere);
+        cohere.disable_token_probs = true;
+        rp.family                  = &cohere.ext;
+    }
 
     // Whisper run extension. Allocated outside rp's scope so its
     // bytes outlive the per-file loop below; the library copies
@@ -743,6 +751,13 @@ int run_asr_file(const cli_args &           args,
         rp.diarize = args.diarize ? TRANSCRIBE_DIARIZE_MODE_ON : TRANSCRIBE_DIARIZE_MODE_OFF;
     }
     rp.transcript_style = args.transcript_style;
+    transcribe_cohere_v2_run_ext cohere;
+    if (args.disable_token_probs &&
+        transcribe_model_accepts_ext_kind(model, TRANSCRIBE_EXT_SLOT_RUN, TRANSCRIBE_EXT_KIND_COHERE_V2_RUN)) {
+        transcribe_cohere_v2_run_ext_init(&cohere);
+        cohere.disable_token_probs = true;
+        rp.family                  = &cohere.ext;
+    }
 
     struct transcribe_whisper_run_ext wx;
     transcribe_whisper_run_ext_init(&wx);

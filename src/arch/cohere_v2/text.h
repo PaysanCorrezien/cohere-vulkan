@@ -55,7 +55,7 @@ class TextProcessor {
 
     // `processor.decode(ids, skip_special_tokens=True)` of one sequence: the
     // tokenizer decode without special tokens, then Python str.strip().
-    std::string decode(const int32_t * ids, size_t n) const;
+    std::string decode(const int32_t * ids, size_t n, std::vector<std::string> * fragments = nullptr) const;
 
     // `tokenizer.convert_tokens_to_string(pieces)` of the pieces of `ids`
     // (the decoder pipeline; specials are NOT skipped).

@@ -87,6 +87,7 @@ void print_usage(const char * argv0) {
                  "  --diarize             (moss/granite-plus) speaker attribution: segments carry\n"
                  "                        speaker ids; granite-plus requests its speaker task\n"
                  "  --no-diarize          disable speaker attribution (the library default)\n"
+                 "  --no-token-probs      (cohere_v2) skip token probabilities and token rows\n"
                  "  --style S             (cohere_v2) transcript style: verbatim keeps fillers and\n"
                  "                        repetitions (default), clean removes them\n"
                  "  --allow CODES         (language ID) comma-separated labels to choose from\n"
@@ -444,6 +445,8 @@ bool parse_args(int argc, char ** argv, cli_args & out) {
         } else if (a == "--no-pnc") {
             out.canary_pnc     = false;
             out.canary_pnc_set = true;
+        } else if (a == "--no-token-probs") {
+            out.disable_token_probs = true;
         } else if (a == "--style") {
             const char * v = take_value(a.c_str());
             if (!v) {

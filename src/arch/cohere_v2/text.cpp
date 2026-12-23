@@ -512,18 +512,33 @@ bool byte_token_value(const std::string & t, uint8_t & value) {
 }
 
 // decoders.Sequence[Replace("▁", " "), ByteFallback, Fuse, Strip(" ", 1, 0)]
-std::string run_decoder(const std::vector<const std::string *> & tokens) {
+std::string run_decoder(const std::vector<const std::string *> & tokens, std::vector<size_t> * ends = nullptr) {
     std::string          fused;
     std::vector<uint8_t> bytes;
     auto                 flush = [&]() {
         if (bytes.empty()) {
             return;
         }
-        if (utf8_valid(bytes.data(), bytes.size())) {
+        const bool valid = utf8_valid(bytes.data(), bytes.size());
+        if (valid) {
             fused.append(reinterpret_cast<const char *>(bytes.data()), bytes.size());
         } else {
             for (size_t k = 0; k < bytes.size(); ++k) {
                 fused += "\xEF\xBF\xBD";  // one U+FFFD per byte of the run
+            }
+        }
+        // Keep UTF-8 intact. Attribute each code point to its final byte.
+        if (ends) {
+            const size_t first = ends->size() - bytes.size();
+            const size_t start = ends->back();
+            size_t       end   = start;
+            for (size_t i = 0; i < bytes.size(); ++i) {
+                if (!valid) {
+                    end += 3;  // U+FFFD
+                } else if (i + 1 == bytes.size() || (bytes[i + 1] & 0xc0) != 0x80) {
+                    end = start + i + 1;
+                }
+                (*ends)[first + i] = end;
             }
         }
         bytes.clear();
@@ -542,13 +557,19 @@ std::string run_decoder(const std::vector<const std::string *> & tokens) {
         uint8_t b = 0;
         if (byte_token_value(replaced, b)) {
             bytes.push_back(b);
+            if (ends) {
+                ends->push_back(fused.size());
+            }
             continue;
         }
         flush();
         fused += replaced;
+        if (ends) {
+            ends->push_back(fused.size());
+        }
     }
     flush();
-    if (!fused.empty() && fused[0] == ' ') {
+    if (!ends && !fused.empty() && fused[0] == ' ') {
         fused.erase(0, 1);
     }
     return fused;
@@ -1075,7 +1096,7 @@ std::string TextProcessor::tokens_to_string(const int32_t * ids, size_t n) const
     return run_decoder(toks);
 }
 
-std::string TextProcessor::decode(const int32_t * ids, size_t n) const {
+std::string TextProcessor::decode(const int32_t * ids, size_t n, std::vector<std::string> * fragments) const {
     // Tokenizer::decode(ids, skip_special_tokens=True): ids outside the
     // vocabulary and special (added) tokens are dropped.
     std::vector<const std::string *> toks;
@@ -1085,7 +1106,21 @@ std::string TextProcessor::decode(const int32_t * ids, size_t n) const {
             toks.push_back(&tokens_[ids[i]]);
         }
     }
-    return py_strip(run_decoder(toks));
+    if (!fragments) {
+        return py_strip(run_decoder(toks));
+    }
+    std::vector<size_t> ends;
+    const auto          raw   = run_decoder(toks, &ends);
+    const auto          text  = py_strip(raw);
+    const size_t        start = raw.find(text);
+    size_t              pos   = start;
+    fragments->clear();
+    for (size_t end : ends) {
+        end = std::clamp(end, start, start + text.size());
+        fragments->push_back(raw.substr(pos, end - pos));
+        pos = end;
+    }
+    return text;
 }
 
 // ---------------------------------------------------------------------------

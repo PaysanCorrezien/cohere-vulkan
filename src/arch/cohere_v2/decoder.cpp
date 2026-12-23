@@ -364,6 +364,24 @@ DecodeGraph build_decode_graph(ggml_context *                 ctx,
         ggml_set_output(dg.argmax);
         dg.step_argmax.push_back(dg.argmax);
         ggml_build_forward_expand(dg.graph, dg.argmax);
+        if (opt.token_probs) {
+            // Greedy selection guarantees softmax(max) >= 1/V. The stable
+            // max-shifted softmax therefore cannot underflow at our index.
+            const int64_t vocab  = dg.logits->ne[0];
+            ggml_tensor * rows   = dg.logits;
+            ggml_tensor * chosen = dg.argmax;
+            if (n > 1) {
+                rows   = ggml_cont(ctx, ggml_view_2d(ctx, rows, vocab, B, n * rows->nb[1], (n - 1) * rows->nb[1]));
+                chosen = ggml_cont(ctx, ggml_view_2d(ctx, chosen, 1, B, n * chosen->nb[0], (n - 1) * chosen->nb[0]));
+            }
+            auto * probs = ggml_soft_max(ctx, rows);
+            auto * selected =
+                ggml_get_rows(ctx, ggml_reshape_3d(ctx, probs, 1, vocab, B), ggml_reshape_2d(ctx, chosen, 1, B));
+            auto * logprob = ggml_log(ctx, selected);
+            ggml_set_output(logprob);
+            dg.step_logprobs.push_back(logprob);
+            ggml_build_forward_expand(dg.graph, logprob);
+        }
         // The next unrolled step embeds this step's greedy tokens.
         ids = dg.argmax;
     }

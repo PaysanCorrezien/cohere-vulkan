@@ -27,6 +27,7 @@
 #include "transcribe-mel.h"
 #include "transcribe-meta.h"
 #include "transcribe-path.h"
+#include "transcribe/cohere_v2.h"
 #include "weights.h"
 
 #include <algorithm>
@@ -577,6 +578,7 @@ transcribe_status init_context(transcribe_model *                model,
 // ---------------------------------------------------------------------------
 
 struct RunConfig {
+    bool                      token_probs = true;
     std::vector<int32_t>      prompt;
     std::string               language;  // a code, or "auto"
     transcribe_timestamp_kind ts_kind = TRANSCRIBE_TIMESTAMPS_WORD;
@@ -607,11 +609,27 @@ DumpLevel resolve_dump_level() {
     return DumpLevel::None;
 }
 
+bool accepts_ext_kind(const transcribe_model *, transcribe_ext_slot slot, uint32_t kind) {
+    return slot == TRANSCRIBE_EXT_SLOT_RUN && kind == TRANSCRIBE_EXT_KIND_COHERE_V2_RUN;
+}
+
+transcribe_status run_validate(const transcribe_session *, const transcribe_run_params * params) {
+    return transcribe_ext_check(params ? params->family : nullptr, TRANSCRIBE_EXT_KIND_COHERE_V2_RUN,
+                                sizeof(transcribe_cohere_v2_run_ext));
+}
+
 transcribe_status make_run_config(CohereV2Session *             s,
                                   CohereV2Model *               m,
                                   const transcribe_run_params * params,
                                   RunConfig &                   rc) {
     const HParams & hp = m->hparams;
+
+    if (const auto st = run_validate(s, params); st != TRANSCRIBE_OK) {
+        return st;
+    }
+    if (params && params->family) {
+        rc.token_probs = !reinterpret_cast<const transcribe_cohere_v2_run_ext *>(params->family)->disable_token_probs;
+    }
 
     // Prompt: prefix + style + language (P apply_transcription_request).
     rc.prompt = hp.prompt_prefix_ids;
@@ -947,17 +965,73 @@ transcribe_status encode_piece(CohereV2Session *     s,
 // ---------------------------------------------------------------------------
 
 struct StreamOut {
+    std::vector<float>   logprobs;
     std::vector<int32_t> generated;  // without eos
     bool                 eos       = false;
     bool                 truncated = false;
 };
 
+// Pinned memory lets the GPU queue all IDs and log probabilities for an
+// unrolled graph before synchronizing. Other backends use ordinary reads.
+struct StepReadback {
+    ggml_backend_t                                                                backend;
+    std::unique_ptr<ggml_backend_buffer, decltype(&transcribe::safe_buffer_free)> buffer{
+        nullptr, transcribe::safe_buffer_free
+    };
+    std::vector<int32_t> host_ids;
+    std::vector<float>   host_logprobs;
+    int32_t *            ids      = nullptr;
+    float *              logprobs = nullptr;
+
+    StepReadback(ggml_backend_t primary, int batch, int unroll, bool probs, bool gpu) : backend(primary) {
+        const size_t count = static_cast<size_t>(batch) * unroll;
+        if (probs && gpu) {
+            if (auto * type = ggml_backend_dev_host_buffer_type(ggml_backend_get_device(primary))) {
+                buffer.reset(ggml_backend_buft_alloc_buffer(type, count * (sizeof(int32_t) + sizeof(float))));
+            }
+        }
+        if (buffer) {
+            ids      = static_cast<int32_t *>(ggml_backend_buffer_get_base(buffer.get()));
+            logprobs = reinterpret_cast<float *>(ids + count);
+        } else {
+            host_ids.resize(count);
+            ids = host_ids.data();
+            if (probs) {
+                host_logprobs.resize(count);
+                logprobs = host_logprobs.data();
+            }
+        }
+    }
+
+    void fetch(ggml_backend_sched_t sched, const DecodeGraph & dg, int batch) {
+        bool queued = false;
+        auto get    = [&](ggml_tensor * tensor, void * dst, size_t bytes) {
+            if (buffer && ggml_backend_sched_get_tensor_backend(sched, tensor) == backend) {
+                ggml_backend_tensor_get_async(backend, tensor, dst, 0, bytes);
+                queued = true;
+            } else {
+                ggml_backend_tensor_get(tensor, dst, 0, bytes);
+            }
+        };
+        for (size_t j = 0; j < dg.step_argmax.size(); ++j) {
+            get(dg.step_argmax[j], ids + j * batch, batch * sizeof(int32_t));
+            if (logprobs) {
+                get(dg.step_logprobs[j], logprobs + j * batch, batch * sizeof(float));
+            }
+        }
+        if (queued) {
+            ggml_backend_synchronize(backend);
+        }
+    }
+};
+
 struct DecodeRequest {
-    const std::vector<int32_t> * prompt    = nullptr;
-    int                          cap       = 0;
-    ggml_type                    kv_type   = GGML_TYPE_F32;
-    DumpLevel                    dump      = DumpLevel::None;  // single stream only
-    bool                         long_form = false;
+    bool                         token_probs = true;
+    const std::vector<int32_t> * prompt      = nullptr;
+    int                          cap         = 0;
+    ggml_type                    kv_type     = GGML_TYPE_F32;
+    DumpLevel                    dump        = DumpLevel::None;  // single stream only
+    bool                         long_form   = false;
 };
 
 KvCache * ensure_cache(CohereV2Session * s, CohereV2Model * m, size_t idx, int n_ctx, int T, ggml_type type) {
@@ -1036,9 +1110,11 @@ transcribe_status decode_streams(CohereV2Session *                    s,
 
     // ---- prefill (step 0) ----
     std::vector<int32_t> next(B, 0);
+    std::vector<float>   logprobs(req.token_probs ? B : 0);
     {
         DecodeOptions opt;
         opt.n_tok         = P;
+        opt.token_probs   = req.token_probs;
         opt.force_vec_dot = force_for(P, B);
         opt.dumps_decoder = single && !req.long_form && req.dump >= DumpLevel::Decoder;
         opt.dumps_full    = single && !req.long_form && req.dump >= DumpLevel::Full;
@@ -1061,6 +1137,9 @@ transcribe_status decode_streams(CohereV2Session *                    s,
             transcribe::debug::dump_tensor("dec.logits_raw", dg.logits, kTag);
         }
         std::vector<int32_t> am(static_cast<size_t>(P) * B);
+        if (req.token_probs) {
+            ggml_backend_tensor_get(dg.step_logprobs.front(), logprobs.data(), 0, B * sizeof(float));
+        }
         ggml_backend_tensor_get(dg.argmax, am.data(), 0, am.size() * sizeof(int32_t));
         for (int b = 0; b < B; ++b) {
             next[b]           = am[static_cast<size_t>(b) * P + (P - 1)];
@@ -1075,6 +1154,9 @@ transcribe_status decode_streams(CohereV2Session *                    s,
             outs[b].eos = true;
         } else {
             outs[b].generated.push_back(next[b]);
+            if (req.token_probs) {
+                outs[b].logprobs.push_back(logprobs[b]);
+            }
             if (P + 1 >= req.cap) {
                 outs[b].truncated = true;  // the sequence is full without eos
             } else {
@@ -1094,6 +1176,7 @@ transcribe_status decode_streams(CohereV2Session *                    s,
     // Off for batches (a stopping stream discards the rest of the block for
     // all of them) and when the step-8 logits are dumped.
     const int        unroll       = single && req.dump < DumpLevel::Full ? decode_unroll(m) : 1;
+    StepReadback     readback(m->plan.primary, B, unroll, req.token_probs, static_steps);
     DecodeGraph      sg;
     std::vector<int> sg_active;
     std::vector<int> sg_windows;
@@ -1111,6 +1194,7 @@ transcribe_status decode_streams(CohereV2Session *                    s,
         const int     nb = static_cast<int>(act.size());
         DecodeOptions opt;
         opt.n_tok         = 1;
+        opt.token_probs   = req.token_probs;
         opt.force_vec_dot = force_for(1, nb);
         DecodeGraph dg;
         if (static_steps) {
@@ -1207,12 +1291,12 @@ transcribe_status decode_streams(CohereV2Session *                    s,
         // Consume the steps in order, exactly as separate single steps would.
         // Once a stream stops, the later unrolled steps ran with a stream set
         // the serial loop would not have used: drop them and recompute.
-        std::vector<int32_t> am(static_cast<size_t>(nb));
+        readback.fetch(s->sched, dg, nb);
         for (size_t j = 0; j < dg.step_argmax.size(); ++j) {
             if (j > 0) {
                 ++step;
             }
-            ggml_backend_tensor_get(dg.step_argmax[j], am.data(), 0, am.size() * sizeof(int32_t));
+            const auto *     am = readback.ids + j * nb;
             std::vector<int> still;
             for (int i = 0; i < nb; ++i) {
                 const int b = active[i];
@@ -1223,6 +1307,9 @@ transcribe_status decode_streams(CohereV2Session *                    s,
                     continue;
                 }
                 outs[b].generated.push_back(am[i]);
+                if (req.token_probs) {
+                    outs[b].logprobs.push_back(readback.logprobs[j * nb + i]);
+                }
                 if (cur_len >= req.cap) {
                     outs[b].truncated = true;
                     continue;
@@ -1271,12 +1358,29 @@ transcribe_status decode_streams(CohereV2Session *                    s,
 
 // One decoded piece of audio (the whole input, or one long-form chunk).
 struct PieceResult {
-    std::string              text;   // stripped
-    std::vector<AlignedWord> words;  // frames relative to the piece
-    std::string              align_error;
-    int                      n_mel_valid = 0;
-    bool                     truncated   = false;
+    std::vector<transcribe_session::TokenEntry> tokens;
+    std::string                                 text;   // stripped
+    std::vector<AlignedWord>                    words;  // frames relative to the piece
+    std::string                                 align_error;
+    int                                         n_mel_valid = 0;
+    bool                                        truncated   = false;
 };
+
+void decode_piece(const TextProcessor & text, const StreamOut & stream, PieceResult & piece) {
+    std::vector<std::string> fragments;
+    const auto &             ids = stream.generated;
+    piece.text                   = text.decode(ids.data(), ids.size(), stream.logprobs.empty() ? nullptr : &fragments);
+    for (size_t i = 0; i < stream.logprobs.size(); ++i) {
+        if (text.is_special(ids[i])) {
+            continue;
+        }
+        transcribe_session::TokenEntry token{};
+        token.id   = ids[i];
+        token.p    = std::exp(stream.logprobs[i]);
+        token.text = std::move(fragments[piece.tokens.size()]);
+        piece.tokens.push_back(std::move(token));
+    }
+}
 
 void align_piece(CohereV2Model * m, const RunConfig & rc, const Encoded & e, bool dump, PieceResult & pr) {
     const HParams &      hp = m->hparams;
@@ -1335,12 +1439,29 @@ void assemble_result(CohereV2Model * m, const RunConfig & rc, const std::vector<
     out.segments.clear();
     out.words.clear();
     out.tokens.clear();
+    auto append_tokens = [&](const PieceResult & piece, transcribe_session::SegmentEntry & seg) {
+        bool join = seg.n_tokens > 0 && !no_space;
+        for (auto token : piece.tokens) {
+            token.seg_index = static_cast<int>(out.segments.size());
+            if (join) {
+                token.text.insert(0, " ");
+                join = false;
+            }
+            out.tokens.push_back(std::move(token));
+            ++seg.n_tokens;
+        }
+    };
 
     const int64_t ms_per_frame = static_cast<int64_t>(hp.fe_hop_length) * 1000 / hp.fe_sample_rate;
     if (rc.ts_kind == TRANSCRIBE_TIMESTAMPS_NONE) {
         if (!full.empty()) {
             transcribe_session::SegmentEntry seg{};
             seg.text = full;
+            for (const auto & piece : pieces) {
+                if (!piece.text.empty()) {
+                    append_tokens(piece, seg);
+                }
+            }
             out.segments.push_back(std::move(seg));
         }
         return;
@@ -1351,7 +1472,9 @@ void assemble_result(CohereV2Model * m, const RunConfig & rc, const std::vector<
         const int64_t t1 = (offset_frames + p.n_mel_valid) * ms_per_frame;
         if (!p.text.empty()) {
             transcribe_session::SegmentEntry seg{};
-            seg.text       = p.text;
+            seg.text        = p.text;
+            seg.first_token = static_cast<int>(out.tokens.size());
+            append_tokens(p, seg);
             seg.t0_ms      = t0;
             seg.t1_ms      = t1;
             seg.first_word = static_cast<int>(out.words.size());
@@ -1465,14 +1588,15 @@ transcribe_status transcribe_one(CohereV2Session * s,
         const int64_t          t_dec0 = ggml_time_us();
         std::vector<StreamOut> outs;
         DecodeRequest          dr;
-        dr.prompt    = &rc.prompt;
-        dr.cap       = rc.cap;
-        dr.kv_type   = rc.kv_type;
-        dr.dump      = dump;
-        dr.long_form = long_form;
-        st           = decode_streams(s, m, { &enc }, dr, outs);
+        dr.token_probs = rc.token_probs;
+        dr.prompt      = &rc.prompt;
+        dr.cap         = rc.cap;
+        dr.kv_type     = rc.kv_type;
+        dr.dump        = dump;
+        dr.long_form   = long_form;
+        st             = decode_streams(s, m, { &enc }, dr, outs);
         if (!outs.empty()) {
-            pr.text      = m->text.decode(outs[0].generated.data(), outs[0].generated.size());
+            decode_piece(m->text, outs[0], pr);
             pr.truncated = outs[0].truncated;
         }
         if (st == TRANSCRIBE_OK && rc.want_words()) {
@@ -1643,6 +1767,7 @@ transcribe_status run_batch(transcribe_session *          session,
         const int64_t          t_dec0 = ggml_time_us();
         std::vector<StreamOut> outs;
         DecodeRequest          dr;
+        dr.token_probs     = rc.token_probs;
         dr.prompt          = &rc.prompt;
         dr.cap             = rc.cap;
         dr.kv_type         = rc.kv_type;
@@ -1656,8 +1781,8 @@ transcribe_status run_batch(transcribe_session *          session,
             }
             PieceResult pr;
             pr.n_mel_valid = encs[b].n_mel_valid;
-            pr.text        = m->text.decode(outs[i].generated.data(), outs[i].generated.size());
-            pr.truncated   = outs[i].truncated;
+            decode_piece(m->text, outs[i], pr);
+            pr.truncated = outs[i].truncated;
             if (st == TRANSCRIBE_OK && rc.want_words()) {
                 align_piece(m, rc, encs[b], false, pr);
             }
@@ -1748,7 +1873,8 @@ extern const Arch arch = {
     /* .stream_feed      = */ nullptr,
     /* .stream_finalize  = */ nullptr,
     /* .stream_reset     = */ nullptr,
-    /* .accepts_ext_kind = */ nullptr,
+    /* .accepts_ext_kind = */ accepts_ext_kind,
+    /* .run_validate = */ run_validate,
 };
 
 }  // namespace transcribe::cohere_v2
