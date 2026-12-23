@@ -3,6 +3,9 @@
 #include "cohere_v2.h"
 #include "ggml-alloc.h"
 #include "gguf.h"
+#ifdef GGML_USE_VULKAN
+#    include "ggml-vulkan.h"
+#endif
 #include "transcribe-log.h"
 #include "transcribe-path.h"
 
@@ -27,8 +30,13 @@ struct EncoderPages {
     ggml_context *        ctx    = nullptr;
     ggml_backend_buffer_t buffer = nullptr;
     ggml_tensor *         slots[2]{};
+    ggml_backend_buffer_t slot_buffers[2]{};
+    void *                mapped[2]{};
 
     ~EncoderPages() {
+        for (auto & slot : slot_buffers) {
+            safe_buffer_free(slot);
+        }
         safe_buffer_free(buffer);
         if (ctx) {
             ggml_free(ctx);
@@ -99,11 +107,27 @@ struct EncoderPages {
         if (!capacity) {
             return TRANSCRIBE_ERR_GGUF;
         }
-        staging.resize(capacity);
-        page_sizes = std::move(sizes);
+        bool needs_staging = false;
+        page_sizes         = std::move(sizes);
         for (int i = 0; i < std::min(n, 2); ++i) {
             slots[i] = ggml_new_tensor_1d(ctx, GGML_TYPE_I8, capacity);
+#ifdef GGML_USE_VULKAN
+            // Preallocated slots are skipped by the context allocator. Leave
+            // any unmappable slot there for the normal tensor_set path.
+            if (m.plan.primary_kind == BackendKind::Vulkan) {
+                slot_buffers[i] = ggml_backend_vk_alloc_mapped(m.plan.primary, capacity, &mapped[i]);
+                if (auto * slot = slot_buffers[i]) {
+                    ggml_backend_buffer_set_usage(slot, GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+                    if (ggml_backend_tensor_alloc(slot, slots[i], ggml_backend_buffer_get_base(slot)) !=
+                        GGML_STATUS_SUCCESS) {
+                        return TRANSCRIBE_ERR_BACKEND;
+                    }
+                }
+            }
+#endif
+            needs_staging |= mapped[i] == nullptr;
         }
+        staging.resize(needs_staging ? capacity : std::min<size_t>(capacity, 1024 * 1024));
         buffer = ggml_backend_alloc_ctx_tensors(ctx, m.plan.primary);
         if (!buffer) {
             return TRANSCRIBE_ERR_OOM;
@@ -122,7 +146,7 @@ struct EncoderPages {
                 const auto idx = gguf_find_tensor(gguf, copy->name);
                 file.seekg(gguf_get_data_offset(gguf) + gguf_get_tensor_offset(gguf, idx));
                 for (size_t pos = 0; pos < ggml_nbytes(copy);) {
-                    const size_t bytes = std::min(capacity, ggml_nbytes(copy) - pos);
+                    const size_t bytes = std::min(staging.size(), ggml_nbytes(copy) - pos);
                     if (!file.read(reinterpret_cast<char *>(staging.data()), bytes)) {
                         log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "cohere_v2: failed to read %s", copy->name);
                         return TRANSCRIBE_ERR_GGUF;
@@ -137,14 +161,18 @@ struct EncoderPages {
     }
 
     bool fetch(size_t i) {
+        // The scheduler has synchronized the slot's previous reader.
+        void * dst = mapped[i % 2];
         file.clear();
         file.seekg(offsets[i]);
-        if (!file.read(reinterpret_cast<char *>(staging.data()), page_sizes[i])) {
+        if (!file.read(static_cast<char *>(dst ? dst : staging.data()), page_sizes[i])) {
             log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "cohere_v2: failed to read encoder block %zu at byte %zu", resident + i,
                     offsets[i]);
             return false;
         }
-        ggml_backend_tensor_set(slots[i % 2], staging.data(), 0, page_sizes[i]);
+        if (!dst) {
+            ggml_backend_tensor_set(slots[i % 2], staging.data(), 0, page_sizes[i]);
+        }
         return true;
     }
 };

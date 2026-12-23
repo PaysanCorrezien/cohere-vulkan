@@ -19,6 +19,9 @@ GGML_BACKEND_API void ggml_backend_vk_get_device_description(int device, char * 
 GGML_BACKEND_API void ggml_backend_vk_get_device_memory(int device, size_t * free, size_t * total);
 
 GGML_BACKEND_API ggml_backend_buffer_type_t ggml_backend_vk_buffer_type(size_t dev_num);
+// Optional coherent device-local storage. The mapping is valid until buffer release.
+// Synchronize all previous GPU users before writing through it.
+GGML_BACKEND_API ggml_backend_buffer_t ggml_backend_vk_alloc_mapped(ggml_backend_t backend, size_t size, void ** mapped);
 // pinned host buffer for use with the CPU backend for faster copies between CPU and GPU
 GGML_BACKEND_API ggml_backend_buffer_type_t ggml_backend_vk_host_buffer_type(void);
 

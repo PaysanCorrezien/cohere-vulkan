@@ -14551,6 +14551,31 @@ ggml_backend_buffer_t ggml_backend_vk_buffer_type_alloc_buffer(ggml_backend_buff
     return ggml_backend_buffer_init(buft, ggml_backend_vk_buffer_interface, bufctx, size);
 }
 
+ggml_backend_buffer_t ggml_backend_vk_alloc_mapped(ggml_backend_t backend, size_t size, void ** mapped) {
+    *mapped = nullptr;
+    if (!ggml_backend_is_vk(backend)) {
+        return nullptr;
+    }
+    auto * buft = ggml_backend_get_default_buffer_type(backend);
+    auto * ctx = (ggml_backend_vk_buffer_type_context *) buft->context;
+    using Flags = vk::MemoryPropertyFlagBits;
+    const auto flags = Flags::eDeviceLocal | Flags::eHostVisible | Flags::eHostCoherent;
+    try {
+        auto buf = ggml_vk_create_buffer_check(ctx->device, size, flags, Flags::eDeviceLocal);
+        if ((buf->memory_property_flags & flags) != flags) {
+            ggml_vk_destroy_buffer(buf);
+            return nullptr;
+        }
+        auto * ptr = buf->ptr;
+        auto * bufctx = new ggml_backend_vk_buffer_context(ctx->device, std::move(buf), ctx->name);
+        auto * result = ggml_backend_buffer_init(buft, ggml_backend_vk_buffer_interface, bufctx, size);
+        *mapped = ptr;
+        return result;
+    } catch (const vk::SystemError &) {
+        return nullptr;
+    }
+}
+
 size_t ggml_backend_vk_buffer_type_get_alignment(ggml_backend_buffer_type_t buft) {
     ggml_backend_vk_buffer_type_context * ctx = (ggml_backend_vk_buffer_type_context *) buft->context;
     return ctx->device->properties.limits.minStorageBufferOffsetAlignment;
