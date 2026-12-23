@@ -44,6 +44,7 @@ struct EncoderConfig {
     // parity path; GPU-only forms never run on CPU.
     bool      gpu          = false;
     bool      metal        = false;
+    bool      vulkan       = false;
     // Pre-encode depthwise convs as ggml's direct op: on GPUs, and on the CPU
     // for quantized files only (BF16 / F16 / F32 keep the im2col form there).
     bool      dw_direct    = false;

@@ -8,6 +8,7 @@
 #include "ggml.h"
 #include "transcribe-debug.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -78,11 +79,26 @@ namespace {
 //    plain transpose [W, H, C] -> [C, W, H], done as one cont(permute) (ggml
 //    Metal's im2col took ~16 ms on this shape on an M1). The CPU keeps the
 //    im2col form.
-ggml_tensor * conv2d_n1(ggml_context * ctx, ggml_tensor * a, ggml_tensor * b, int s, int p) {
+ggml_tensor * conv2d_n1(ggml_context * ctx,
+                        ggml_tensor *  a,
+                        ggml_tensor *  b,
+                        int            s,
+                        int            p,
+                        ggml_tensor *  bias = nullptr,
+                        ggml_tensor *  mask = nullptr) {
     ggml_tensor * im =
         ggml_im2col(ctx, a, b, s, s, p, p, 1, 1, /*is_2D=*/true, GGML_TYPE_F32);  // [IC*KH*KW, OW, OH, 1]
     ggml_tensor * r = ggml_mul_mat(ctx, ggml_reshape_2d(ctx, im, im->ne[0], im->ne[1] * im->ne[2]),
                                    ggml_reshape_2d(ctx, a, a->ne[0] * a->ne[1] * a->ne[2], a->ne[3]));  // [OW*OH, OC]
+    if (bias != nullptr) {
+        // Keep the matmul result flat so the allocator can reuse it for the bias add.
+        r = ggml_add(ctx, r, ggml_reshape_2d(ctx, bias, 1, a->ne[3]));
+        if (mask != nullptr) {
+            ggml_tensor * expanded = ggml_repeat_4d(ctx, mask, im->ne[1], im->ne[2], 1, 1);
+            r                      = ggml_mul(ctx, r, ggml_reshape_2d(ctx, expanded, r->ne[0], 1));
+        }
+        r = ggml_silu(ctx, r);
+    }
     return ggml_reshape_4d(ctx, r, im->ne[1], im->ne[2], a->ne[3], 1);
 }
 
@@ -178,8 +194,16 @@ struct Builder {
         return out;
     }
 
-    ggml_tensor * time_mask(ggml_tensor * x, int stage) {
+    ggml_tensor * mask_rows(int stage, int offset, int64_t count) {
         ggml_tensor * m = eg.sub_masks[stage];
+        if (!m || count == m->ne[1]) {
+            return m;
+        }
+        return ggml_view_2d(ctx, m, 1, count, m->nb[1], offset * m->nb[1]);
+    }
+
+    ggml_tensor * time_mask(ggml_tensor * x, int stage, int offset) {
+        ggml_tensor * m = mask_rows(stage, offset, x->ne[1]);
         return m != nullptr ? ggml_mul(ctx, x, m) : x;
     }
 
@@ -227,44 +251,59 @@ EncoderGraph build_encoder_graph(ggml_context * ctx, const Weights & w, const HP
 
     int t_full  = T_mel;
     int t_valid = L;
-    // conv0 -> mask -> act. Every Conv2d output is masked in time to the
-    // valid length (pointwise convs keep the length), before the activation.
-    x           = conv2d_n1(ctx, w.pre_encode.conv0_w, x, s, pad);
-    x           = conf::add_conv_bias(ctx, x, w.pre_encode.conv0_b);
-    t_full      = subsample_stage(t_full, hp);
-    t_valid     = subsample_stage(t_valid, hp);
-    bd.new_sub_mask(0, t_full, t_valid);
-    x = bd.time_mask(x, 0);
-    x = ggml_silu(ctx, x);
-    for (int st = 0; st + 1 < hp.sub_n_stages; ++st) {
-        // Direct depthwise op (one pass over all channels) on GPUs and, on the
-        // CPU, for quantized files (CPU wall time -1..-13%, nano Q8_0 most).
-        // BF16 / F16 / F32 files on the CPU keep the im2col form (the C
-        // channels as C single-channel images, vec_dot over K = 9): the
-        // reference-dtype parity path the tolerances are measured on; the
-        // direct op rounds differently (as accurate vs a float64 evaluation,
-        // but a different draw at the ill-conditioned frames).
-        x       = cfg.dw_direct ? ggml_conv_2d_dw_direct(ctx, w.pre_encode.dw_w[st], x, s, s, pad, pad, 1, 1) :
-                                  conf::conv_2d_dw_f32(ctx, w.pre_encode.dw_w[st], x, s, s, pad, pad, 1, 1);
-        x       = conf::add_conv_bias(ctx, x, w.pre_encode.dw_b[st]);
+    for (int stage = 0; stage < hp.sub_n_stages; ++stage) {
         t_full  = subsample_stage(t_full, hp);
         t_valid = subsample_stage(t_valid, hp);
-        bd.new_sub_mask(1 + 2 * st, t_full, t_valid);
-        x = bd.time_mask(x, 1 + 2 * st);
-        x = cfg.gpu ? pointwise_n1(ctx, w.pre_encode.pw_w[st], x) : conv2d_n1(ctx, w.pre_encode.pw_w[st], x, 1, 0);
-        x = conf::add_conv_bias(ctx, x, w.pre_encode.pw_b[st]);
-        bd.new_sub_mask(2 + 2 * st, t_full, t_valid);
-        x = bd.time_mask(x, 2 + 2 * st);
-        x = ggml_silu(ctx, x);
+        bd.new_sub_mask(2 * stage, t_full, t_valid);
+        if (stage > 0) {
+            bd.new_sub_mask(2 * stage - 1, t_full, t_valid);
+        }
     }
-    // Flatten like transpose(1, 2).reshape(B, T, C * F): channel-major, then
-    // freq. x [F', T, C] -> [F', C, T] -> [C * F', T].
-    {
-        const int64_t F = x->ne[0];
-        const int64_t C = x->ne[2];
-        x               = ggml_cont(ctx, ggml_permute(ctx, x, 0, 2, 1, 3));
-        x               = ggml_reshape_2d(ctx, x, F * C, t_full);
+
+    // With stride 2 and kernel 3, final row j reads mel rows j*factor +/- (factor-1).
+    // Start one output row early to keep every stage stride-aligned. Only that
+    // extra row can see artificial left padding. The right edge needs no overlap.
+    const bool    tiled  = cfg.vulkan && s == 2 && hp.sub_kernel == 3;
+    const int     tiles  = tiled ? std::min(4, t_full) : 1;
+    ggml_tensor * mel    = x;
+    ggml_tensor * joined = nullptr;
+    for (int tile = 0; tile < tiles; ++tile) {
+        const int lo     = int(int64_t(t_full) * tile / tiles);
+        const int hi     = int(int64_t(t_full) * (tile + 1) / tiles);
+        const int start  = std::max(0, lo - 1) * hp.sub_factor;
+        const int end    = hi == t_full ? T_mel : hi * hp.sub_factor;
+        int       offset = start / s;
+        if (tiled) {
+            ggml_tensor * input = ggml_view_2d(ctx, mel, hp.n_mels, end - start, mel->nb[1], start * mel->nb[1]);
+            x                   = conv2d_n1(ctx, w.pre_encode.conv0_w, input, s, pad, w.pre_encode.conv0_b,
+                                            bd.mask_rows(0, offset, subsample_stage(end - start, hp)));
+        } else {
+            x = conv2d_n1(ctx, w.pre_encode.conv0_w, mel, s, pad);
+            x = conf::add_conv_bias(ctx, x, w.pre_encode.conv0_b);
+            x = ggml_silu(ctx, bd.time_mask(x, 0, 0));
+        }
+        for (int st = 0; st + 1 < hp.sub_n_stages; ++st) {
+            offset /= s;
+            // Reference-dtype CPU files keep im2col for its rounding behavior.
+            x = cfg.dw_direct ? ggml_conv_2d_dw_direct(ctx, w.pre_encode.dw_w[st], x, s, s, pad, pad, 1, 1) :
+                                conf::conv_2d_dw_f32(ctx, w.pre_encode.dw_w[st], x, s, s, pad, pad, 1, 1);
+            x = conf::add_conv_bias(ctx, x, w.pre_encode.dw_b[st]);
+            x = bd.time_mask(x, 1 + 2 * st, offset);
+            x = cfg.gpu ? pointwise_n1(ctx, w.pre_encode.pw_w[st], x) : conv2d_n1(ctx, w.pre_encode.pw_w[st], x, 1, 0);
+            x = conf::add_conv_bias(ctx, x, w.pre_encode.pw_b[st]);
+            x = ggml_silu(ctx, bd.time_mask(x, 2 + 2 * st, offset));
+        }
+
+        // Flatten [F, T, C] in channel-major order, then join along time.
+        const int64_t width = x->ne[0] * x->ne[2];
+        x                   = ggml_cont(ctx, ggml_permute(ctx, x, 0, 2, 1, 3));
+        x                   = ggml_reshape_2d(ctx, x, width, hi - offset);
+        if (lo > offset) {
+            x = ggml_view_2d(ctx, x, width, hi - lo, x->nb[1], x->nb[1]);
+        }
+        joined = joined ? ggml_concat(ctx, joined, x, 1) : x;
     }
+    x = joined;
     x = bd.linear(x, w.pre_encode.out_w, w.pre_encode.out_b);  // [d, T_full]
     if (bd.keep(DumpLevel::Light)) {
         bd.dump(x, "enc.pre_encode.out");

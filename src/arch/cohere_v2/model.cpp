@@ -783,6 +783,7 @@ transcribe_status encode_piece(CohereV2Session *     s,
         using transcribe::BackendKind;
         const BackendKind k = m->plan.primary_kind;
         cfg.metal           = (k == BackendKind::Metal);
+        cfg.vulkan          = (k == BackendKind::Vulkan);
         cfg.gpu = cfg.metal || k == BackendKind::Vulkan || k == BackendKind::Cuda || k == BackendKind::Rocm ||
                   k == BackendKind::Sycl || k == BackendKind::OtherGpu;
     }
