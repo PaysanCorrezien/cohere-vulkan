@@ -29,6 +29,7 @@
 #include <cstring>
 #include <fstream>
 #include <ios>
+#include <memory>
 #include <stdexcept>
 #include <vector>
 
@@ -771,10 +772,10 @@ transcribe_status stream_tensor_data(const std::string &   path,
     // Vulkan grows a per-device staging buffer, kept for the life of the
     // process, to the largest single write (243 MiB for Qwen3-ASR-1.7B's token
     // embedding), on top of ours.
-    constexpr size_t k_stage_chunk = size_t(16) << 20;
+    constexpr size_t k_stage_chunk = size_t(2) << 20;
 
     const size_t         data_offset = gguf_get_data_offset(gguf_data);
-    std::vector<uint8_t> staging;
+    std::unique_ptr<uint8_t[]> staging;
 
     for (ggml_tensor * t = ggml_get_first_tensor(ctx_meta); t != nullptr; t = ggml_get_next_tensor(ctx_meta, t)) {
         if (skip != nullptr && skip->is_mapped(t)) {
@@ -811,19 +812,18 @@ transcribe_status stream_tensor_data(const std::string &   path,
             continue;
         }
 
-        const size_t chunk = std::min(nbytes, k_stage_chunk);
-        if (staging.size() < chunk) {
-            staging.resize(chunk);
+        if (!staging) {
+            staging.reset(new uint8_t[k_stage_chunk]);
         }
         for (size_t done = 0; done < nbytes;) {
-            const size_t n = std::min(nbytes - done, staging.size());
-            fin.read(reinterpret_cast<char *>(staging.data()), static_cast<std::streamsize>(n));
+            const size_t n = std::min(nbytes - done, k_stage_chunk);
+            fin.read(reinterpret_cast<char *>(staging.get()), static_cast<std::streamsize>(n));
             if (!fin) {
                 log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: short read for tensor \"%s\" (%zu bytes)", error_tag, t->name,
                         nbytes);
                 return TRANSCRIBE_ERR_GGUF;
             }
-            ggml_backend_tensor_set(t, staging.data(), done, n);
+            ggml_backend_tensor_set(t, staging.get(), done, n);
             done += n;
         }
     }

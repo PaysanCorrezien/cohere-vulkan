@@ -176,7 +176,7 @@ transcribe_status allocate_copied_weights(ggml_context *      ctx_meta,
 
 // Stream tensor data from the GGUF data section on disk into
 // already-allocated backend buffer slots: read straight into host buffers,
-// uploaded through ggml_backend_tensor_set in bounded (16 MiB) chunks
+// uploaded through ggml_backend_tensor_set in bounded (2 MiB) chunks
 // otherwise. Tensors that `skip` maps are left alone (they already hold the
 // file bytes); with skip == nullptr every tensor in ctx_meta is streamed.
 //
