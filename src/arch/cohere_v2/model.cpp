@@ -22,6 +22,7 @@
 #include "transcribe-batch-util.h"
 #include "transcribe-debug.h"
 #include "transcribe-env.h"
+#include "transcribe-flash-policy.h"
 #include "transcribe-load-common.h"
 #include "transcribe-loader.h"
 #include "transcribe-log.h"
@@ -39,6 +40,7 @@
 #include <cstring>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <initializer_list>
 #include <memory>
 #include <string>
@@ -793,14 +795,21 @@ transcribe_status ensure_sched(CohereV2Session * s, CohereV2Model * m) {
     return TRANSCRIBE_OK;
 }
 
-transcribe_status alloc_and_compute(CohereV2Session *             s,
-                                    ggml_cgraph *                 g,
-                                    const std::function<void()> & fill,
-                                    const char *                  what) {
+transcribe_status alloc_and_compute(CohereV2Session *                s,
+                                    ggml_cgraph *                    g,
+                                    const std::function<void()> &    fill,
+                                    const char *                     what,
+                                    std::future<transcribe_status> * input = nullptr) {
     ggml_backend_sched_reset(s->sched);
     if (!TRANSCRIBE_ALLOC_SCHED_GRAPH(s->sched, g, kTag)) {
         log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: %s graph allocation failed (out of memory)", kTag, what);
         return TRANSCRIBE_ERR_OOM;
+    }
+    if (input && input->valid()) {
+        if (const auto st = input->get(); st != TRANSCRIBE_OK) {
+            log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: %s input failed (%s)", kTag, what, transcribe_status_string(st));
+            return st;
+        }
     }
     fill();
     if (const ggml_status gs = ggml_backend_sched_graph_compute(s->sched, g); gs != GGML_STATUS_SUCCESS) {
@@ -877,18 +886,39 @@ transcribe_status encode_piece(CohereV2Session *     s,
                 2 * hp.fe_hop_length);
         return TRANSCRIBE_ERR_INVALID_ARG;
     }
-    const int64_t t_mel0 = ggml_time_us();
-    int           n_mels = 0, T_mel = 0;
-    if (const auto st = m->mel->compute(pcm, n_samples, s->mel_buf, n_mels, T_mel); st != TRANSCRIBE_OK) {
-        log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: mel frontend failed (%s)", kTag, transcribe_status_string(st));
-        return st;
+    out.n_mel_valid       = static_cast<int>(n_samples / static_cast<size_t>(hp.fe_hop_length));
+    const int T_mel       = m->mel->n_frames_for(n_samples);
+    int64_t   mel_end     = 0;
+    auto      compute_mel = [&]() {
+        const int64_t start  = ggml_time_us();
+        int           n_mels = 0, frames = 0;
+        const auto    st = m->mel->compute(pcm, n_samples, s->mel_buf, n_mels, frames);
+        mel_end          = ggml_time_us();
+        out.mel_us       = mel_end - start;
+        if (st != TRANSCRIBE_OK) {
+            return st;
+        }
+        return n_mels == hp.n_mels && frames == T_mel && frames == out.n_mel_valid + 1 ? TRANSCRIBE_OK :
+                                                                                         TRANSCRIBE_ERR_BACKEND;
+    };
+    // Graph shapes depend on the sample count alone. Join before the first
+    // upload, while the scheduler and backend stay on the calling thread.
+    std::future<transcribe_status> pending;
+#ifndef TRANSCRIBE_ENABLE_VALIDATION_HOOKS
+    if (m->plan.primary_kind == transcribe::BackendKind::Vulkan && !m->pages && !opt.group &&
+        opt.dump == DumpLevel::None && n_samples >= static_cast<size_t>(hp.fe_sample_rate)) {
+        try {
+            pending = std::async(std::launch::async, compute_mel);
+        } catch (const std::system_error &) {
+            // Thread creation failed. Use the synchronous path below.
+        }
     }
-    out.mel_us      = ggml_time_us() - t_mel0;
-    out.n_mel_valid = static_cast<int>(n_samples / static_cast<size_t>(hp.fe_hop_length));
-    if (n_mels != hp.n_mels || T_mel != out.n_mel_valid + 1) {
-        log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: unexpected mel shape [%d, %d] for %zu samples", kTag, n_mels, T_mel,
-                n_samples);
-        return TRANSCRIBE_ERR_BACKEND;
+#endif
+    if (!pending.valid()) {
+        if (const auto st = compute_mel(); st != TRANSCRIBE_OK) {
+            log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: mel frontend failed (%s)", kTag, transcribe_status_string(st));
+            return st;
+        }
     }
 #ifdef TRANSCRIBE_ENABLE_VALIDATION_HOOKS
     // Validation hook (compiled in only with -DTRANSCRIBE_ENABLE_VALIDATION_HOOKS):
@@ -993,11 +1023,12 @@ transcribe_status encode_piece(CohereV2Session *     s,
                 ggml_backend_tensor_set(eg.mel_in, s->mel_buf.data(), 0, s->mel_buf.size() * sizeof(float));
                 fill_encoder_inputs(eg, hp, dump_rope ? &cos_tab : nullptr, dump_rope ? &sin_tab : nullptr);
             },
-            "encoder");
+            "encoder", &pending);
         st != TRANSCRIBE_OK) {
         return st;
     }
-    out.enc_us = ggml_time_us() - t_enc0;
+    // Exclude the portion already counted in mel_us when the two stages overlap.
+    out.enc_us = ggml_time_us() - t_enc0 - std::clamp<int64_t>(mel_end - t_enc0, 0, out.mel_us);
     if (paging) {
         if (paging->status != TRANSCRIBE_OK) {
             return paging->status;
@@ -1109,6 +1140,36 @@ struct DecodeRequest {
     bool                         long_form   = false;
 };
 
+// On by default on Vulkan; TRANSCRIBE_COHERE_V2_DEC_FA=0 or TRANSCRIBE_NO_FLASH
+// keeps the explicit softmax form, as do devices without the flash kernel.
+bool decoder_flash(const CohereV2Model * m, ggml_type kv_type) {
+    if (m->plan.primary_kind != transcribe::BackendKind::Vulkan) {
+        return false;
+    }
+    const char * flag    = std::getenv("TRANSCRIBE_COHERE_V2_DEC_FA");
+    bool         encoder = false;
+    bool         decoder = !(flag != nullptr && flag[0] == '0');
+    transcribe::flash::apply_env_overrides(encoder, decoder);
+    if (!decoder) {
+        return false;
+    }
+    ggml_init_params ip{};
+    ip.mem_size        = 8 * ggml_tensor_overhead();
+    ip.no_alloc        = true;
+    ggml_context * ctx = ggml_init(ip);
+    if (ctx == nullptr) {
+        return false;
+    }
+    const int64_t hd   = m->hparams.dec_head_dim;
+    ggml_tensor * q    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, hd, 1, m->hparams.dec_n_heads);
+    ggml_tensor * k    = ggml_new_tensor_3d(ctx, kv_type, hd, 32, m->hparams.dec_n_kv_heads);
+    ggml_tensor * v    = ggml_new_tensor_3d(ctx, kv_type, hd, 32, m->hparams.dec_n_kv_heads);
+    ggml_tensor * mask = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 32, 1);
+    const bool    ok   = ggml_backend_supports_op(m->plan.primary, ggml_flash_attn_ext(ctx, q, k, v, mask, 1.0f, 0, 0));
+    ggml_free(ctx);
+    return ok;
+}
+
 KvCache * ensure_cache(CohereV2Session * s, CohereV2Model * m, size_t idx, int n_ctx, int T, ggml_type type) {
     if (s->caches.size() <= idx) {
         s->caches.resize(idx + 1);
@@ -1117,8 +1178,9 @@ KvCache * ensure_cache(CohereV2Session * s, CohereV2Model * m, size_t idx, int n
     if (!c) {
         c = std::make_unique<KvCache>();
     }
-    if (c->buffer == nullptr || c->n_ctx != n_ctx || c->T != T || c->type != type) {
-        if (!c->init(m->plan.primary, m->hparams, n_ctx, T, type)) {
+    const bool flash = decoder_flash(m, type);
+    if (c->buffer == nullptr || c->flash != flash || c->n_ctx != n_ctx || c->T != T || c->type != type) {
+        if (!c->init(m->plan.primary, m->hparams, n_ctx, T, type, flash)) {
             return nullptr;
         }
     }

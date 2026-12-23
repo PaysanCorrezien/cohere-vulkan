@@ -1,4 +1,5 @@
 #include "ggml-vulkan-common.h"
+#include <future>
 
 static vk_device_architecture get_device_architecture(const vk::PhysicalDevice& device) {
     vk::PhysicalDeviceProperties props = device.getProperties();
@@ -2719,9 +2720,21 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
         spec_fn_t cm2_spec = [&](const std::vector<uint32_t>& wt, bool a) { return ggml_vk_mul_mm_cm2_spec(wt, a); };
         auto create_cm2_pipelines = [&](vk_matmul_pipeline_key key, const std::vector<vk_tile_config>& tc,
                                         const std::string& name, size_t len, const void* data, uint32_t pc_size, uint32_t pc, const spec_fn_t& spec) {
-            create_mm_pipelines(key, tc, name, len, data, pc_size, pc, spec, true);
+            // Compiling quarter- and half-width tails triples the fast path in these
+            // FP16 accumulation shaders. The full tile already handles padded columns.
+            const bool full_tile = key.f16acc && (key.type_a == GGML_TYPE_F16 || key.type_a == GGML_TYPE_Q3_K ||
+                                                  key.type_a == GGML_TYPE_Q4_K || key.type_a == GGML_TYPE_Q5_K ||
+                                                  key.type_a == GGML_TYPE_Q8_0);
+            auto tile_spec = [&](const std::vector<uint32_t> & wt, bool aligned) {
+                auto constants = spec(wt, aligned);
+                if (full_tile) {
+                    constants[4] = 0; // enable_smaller_matrices
+                }
+                return constants;
+            };
+            create_mm_pipelines(key, tc, name, len, data, pc_size, pc, tile_spec, true);
             key.stream_k = true;
-            create_mm_pipelines(key, tc, name, len, data, pc_size, pc, spec, true);
+            create_mm_pipelines(key, tc, name, len, data, pc_size, pc, tile_spec, true);
         };
 
         // F16 x F16
@@ -3262,7 +3275,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     }
 
     // Set up tile selector functions
-    if (device->coopmat2) {
+    if (!device->matmul_tile_selector && device->coopmat2) {
         device->matmul_tile_selector = [](uint32_t m, uint32_t n, uint32_t /*k*/, uint32_t shader_core_count,
                                           const std::vector<vk_matmul_pipeline_pair>& configs) -> uint32_t {
             if (configs.size() <= 1) return 0;
@@ -3282,7 +3295,10 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             uint32_t crossover_large = configs[1].unaligned->wg_denoms[1];
             bool prefer_large = tiles_m > shader_core_count || tiles_l > shader_core_count ||
                                 (tiles_l <= shader_core_count / 3 && tiles_m > shader_core_count / 2);
-            if (n > crossover_large && prefer_large) return last;
+            if (n > crossover_large && prefer_large) {
+                // Reuse the medium pipeline instead of compiling a separate 128x256 tile.
+                return configs[last].unaligned->wg_denoms[1] == 256 ? 1 : last;
+            }
             uint32_t crossover_medium_m = configs[0].unaligned->wg_denoms[0];
             uint32_t crossover_medium_n = configs[0].unaligned->wg_denoms[1];
             if (m > crossover_medium_m && n > crossover_medium_n) return 1;
@@ -3302,7 +3318,7 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
             if (n > crossover_medium) return 1;
             return 0;
         };
-    } else {
+    } else if (!device->matmul_tile_selector) {
         // Intel Xe2: 32x32 tiles stay faster up to n = 64. Measured on an Arc
         // 140V with an ASR encoder (Cohere Transcribe 2 Nano, 3-5 s of audio =
         // 38-64 frames): 4 s encode 38 -> 34 ms; longer inputs unchanged.
@@ -4006,8 +4022,8 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
 
     ggml_vk_create_pipeline(device, device->pipeline_silu_back_f32, "silu_back_f32", silu_back_f32_len, silu_back_f32_data, "main", 3, sizeof(vk_op_push_constants), {512, 1, 1}, {}, 1);
 
-    ggml_vk_create_pipeline(device, device->pipeline_soft_max_f32, "soft_max_f32", soft_max_f32_len, soft_max_f32_data, "main", 4, sizeof(vk_op_soft_max_push_constants), {1, 1, 1}, { device->subgroup_size }, 1);
-    ggml_vk_create_pipeline(device, device->pipeline_soft_max_f32_wg512, "soft_max_f32_wg512", soft_max_f32_len, soft_max_f32_data, "main", 4, sizeof(vk_op_soft_max_push_constants), {1, 1, 1}, { 512 }, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_soft_max_f32, "soft_max_f32", soft_max_f32_len, soft_max_f32_data, "main", 4, sizeof(vk_op_soft_max_push_constants), {1, 1, 1}, { device->subgroup_size, !device->coopmat2 }, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_soft_max_f32_wg512, "soft_max_f32_wg512", soft_max_f32_len, soft_max_f32_data, "main", 4, sizeof(vk_op_soft_max_push_constants), {1, 1, 1}, { 512, !device->coopmat2 }, 1);
     ggml_vk_create_pipeline(device, device->pipeline_soft_max_f32_f16, "soft_max_f32_f16", soft_max_f32_f16_len, soft_max_f32_f16_data, "main", 4, sizeof(vk_op_soft_max_push_constants), {1, 1, 1}, { device->subgroup_size }, 1);
     ggml_vk_create_pipeline(device, device->pipeline_soft_max_f32_f16_wg512, "soft_max_f32_f16_wg512", soft_max_f32_f16_len, soft_max_f32_f16_data, "main", 4, sizeof(vk_op_soft_max_push_constants), {1, 1, 1}, { 512 }, 1);
     ggml_vk_create_pipeline(device, device->pipeline_soft_max_back_f32, "soft_max_back_f32", soft_max_back_f32_len, soft_max_back_f32_data, "main", 3, sizeof(vk_op_push_constants), {1, 1, 1}, { device->subgroup_size }, 1, true);
@@ -7274,7 +7290,7 @@ static ggml_type ggml_vk_mul_mat_b_type(
     return f16_type;
 }
 
-static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, bool disable_split_k) {
+static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& subctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst, bool disable_split_k, vk_pipeline * selected = nullptr) {
     VK_LOG_DEBUG("ggml_vk_mul_mat_q_f16((" << src0 << ", name=" << src0->name << ", type=" << ggml_type_name(src0->type) << ", ne0=" << src0->ne[0] << ", ne1=" << src0->ne[1] << ", ne2=" << src0->ne[2] << ", ne3=" << src0->ne[3] << ", nb0=" << src0->nb[0] << ", nb1=" << src0->nb[1] << ", nb2=" << src0->nb[2] << ", nb3=" << src0->nb[3];
     std::cerr << "), (" << src1 << ", name=" << src1->name << ", type=" << ggml_type_name(src1->type) << ", ne0=" << src1->ne[0] << ", ne1=" << src1->ne[1] << ", ne2=" << src1->ne[2] << ", ne3=" << src1->ne[3] << ", nb0=" << src1->nb[0] << ", nb1=" << src1->nb[1] << ", nb2=" << src1->nb[2] << ", nb3=" << src1->nb[3];
     std::cerr << "), (" << dst << ", name=" << dst->name << ", type=" << ggml_type_name(dst->type) << ", ne0=" << dst->ne[0] << ", ne1=" << dst->ne[1] << ", ne2=" << dst->ne[2] << ", ne3=" << dst->ne[3] << ", nb0=" << dst->nb[0] << ", nb1=" << dst->nb[1] << ", nb2=" << dst->nb[2] << ", nb3=" << dst->nb[3];
@@ -7381,6 +7397,12 @@ static void ggml_vk_mul_mat_q_f16(ggml_backend_vk_context * ctx, vk_context& sub
 
     if (needs_64b_indexing) {
         pipeline = ggml_vk_get_64b_indexing_pipeline(ctx, pipeline);
+    }
+
+    // The graph prepass needs the same selection, without staging or dispatch.
+    if (selected) {
+        *selected = pipeline;
+        return;
     }
 
     // Reserve extra storage in the N dimension for the Y matrix, so we can avoid bounds-checking
@@ -15959,10 +15981,50 @@ static void ggml_vk_graph_reuse_release(ggml_backend_vk_context * ctx) {
     ctx->pipeline_descriptor_set_requirements = 0;
 }
 
+static void ggml_vk_compile_matmuls(ggml_backend_vk_context * ctx, ggml_cgraph * graph) {
+    if (!ctx->device->coopmat2 || ctx->matmuls_prepared || graph->n_nodes < 2) {
+        return;
+    }
+
+    std::vector<vk_pipeline> pending;
+    vk_context unused;
+    for (int i = 0; i < graph->n_nodes; ++i) {
+        ggml_tensor * dst = graph->nodes[i];
+        if (dst->op != GGML_OP_MUL_MAT || !(dst->flags & GGML_TENSOR_FLAG_COMPUTE) ||
+            dst->ne[0] <= 1 || dst->ne[1] <= ggml_vk_mul_mat_vec_max_cols(ctx->device) || ggml_is_empty(dst) ||
+            ggml_nbytes(dst->src[0]) > ctx->device->properties.limits.maxStorageBufferRange ||
+            ggml_vk_can_use_fwht(ctx, dst->src[1], dst)) {
+            continue;
+        }
+        vk_pipeline pipeline;
+        ggml_vk_mul_mat_q_f16(ctx, unused, dst->src[0], dst->src[1], dst, false, &pipeline);
+        if (!pipeline->compiled && std::find(pending.begin(), pending.end(), pipeline) == pending.end()) {
+            pending.push_back(pipeline);
+        }
+    }
+    if (pending.size() < 2) {
+        return;
+    }
+    ctx->matmuls_prepared = true;
+
+    // One background compiler plus the calling thread bounds driver scratch memory.
+    // Finish both before recording commands that reference these pipelines.
+    std::atomic<size_t> next{0};
+    auto compile = [&] {
+        for (size_t i = next++; i < pending.size(); i = next++) {
+            ggml_vk_load_shaders(ctx->device, pending[i]);
+        }
+    };
+    auto worker = std::async(std::launch::async | std::launch::deferred, compile);
+    compile();
+    worker.get();
+}
+
 static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cgraph * cgraph) {
     VK_LOG_DEBUG("ggml_backend_vk_graph_compute(" << cgraph->n_nodes << " nodes)");
     ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
 
+    ggml_vk_compile_matmuls(ctx, cgraph);
     ctx->device->diag_cgraph = nullptr;
     ctx->device->diag_prev_start = -1;
     ctx->device->diag_prev_end = -1;

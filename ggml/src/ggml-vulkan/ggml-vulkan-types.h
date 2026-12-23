@@ -1381,6 +1381,7 @@ struct ggml_backend_vk_context {
     std::vector<std::vector<vk::DescriptorBufferInfo>> descriptor_set_bindings;
     uint64_t descriptor_set_bindings_destroy_count {};
     uint32_t descriptor_set_idx {};
+    bool matmuls_prepared = false;
     uint32_t pipeline_descriptor_set_requirements {};
     // Sets below this index belong to the recorded graph (graph_reuse_*) and
     // are not handed out to other graphs.

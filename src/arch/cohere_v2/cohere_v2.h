@@ -58,7 +58,8 @@ struct KvCache {
     int                   n_ctx   = 0;
     int                   T       = 0;
 
-    bool init(ggml_backend_t backend, const HParams & hp, int n_ctx, int T, ggml_type type);
+    bool flash = false;
+    bool init(ggml_backend_t backend, const HParams & hp, int n_ctx, int T, ggml_type type, bool use_flash = false);
     void free();
 
     KvCache() = default;
