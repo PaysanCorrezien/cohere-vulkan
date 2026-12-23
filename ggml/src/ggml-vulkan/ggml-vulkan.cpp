@@ -16630,7 +16630,7 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
         }
     }
 
-    if (ctx->device->disable_graph_optimize) {
+    if (ctx->device->disable_graph_optimize || (params && params->preserve_order)) {
         return;
     }
 

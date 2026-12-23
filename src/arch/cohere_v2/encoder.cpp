@@ -233,7 +233,7 @@ EncoderGraph build_encoder_graph(ggml_context * ctx, const Weights & w, const HP
     const int nh    = hp.enc_n_heads;
     const int hd    = hp.enc_head_dim;
 
-    eg.graph = ggml_new_graph_custom(ctx, 32768, false);
+    eg.graph = ggml_new_graph_custom(ctx, cfg.group ? 2048 : 32768, false);
 
     eg.mel_in = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, T_mel, hp.n_mels);
     ggml_set_name(eg.mel_in, "enc.mel.in");
@@ -498,6 +498,24 @@ EncoderGraph build_encoder_graph(ggml_context * ctx, const Weights & w, const HP
         }
     }
 
+    if (cfg.group) {
+        // Run the large timestamp heads one piece at a time. Only the
+        // final state and optional intermediate taps survive the group.
+        auto split = [&](ggml_tensor *& t) {
+            ggml_set_output(t);
+            eg.states.push_back(t);
+            t = ggml_dup_tensor(ctx, t);
+            ggml_set_input(t);
+            eg.tail_inputs.push_back(t);
+        };
+        split(x);
+        if (cfg.heads) {
+            split(ctc_src);
+            split(wbh_src);
+            eg.tail_inputs.push_back(ggml_dup_tensor(ctx, eg.mel_in));
+            ggml_set_input(eg.tail_inputs.back());
+        }
+    }
     // Final RMSNorm (M CohereAsrV2Encoder.out_norm) and the decoder's
     // encoder projection (M CohereAsrV2Decoder.proj, no bias).
     ggml_tensor * fin = bd.rms(x, w.enc_final_norm);
@@ -512,6 +530,7 @@ EncoderGraph build_encoder_graph(ggml_context * ctx, const Weights & w, const HP
     ggml_build_forward_expand(eg.graph, eg.enc_dec_out);
 
     if (cfg.heads) {
+        auto * mel_input = cfg.group ? eg.tail_inputs.back() : eg.mel_in;
         const bool    lf_dump = cfg.long_form && cfg.dump_level != DumpLevel::None;
         // CTC head (M _word_timestamp_logits, CohereAsrV2EncoderCTCHead: a
         // kernel-1 Conv1d) on block ctc_layer's output, all T_full frames.
@@ -550,10 +569,10 @@ EncoderGraph build_encoder_graph(ggml_context * ctx, const Weights & w, const HP
         if (cfg.metal) {
             ggml_tensor * mel_c = ggml_cont(
                 ctx,
-                ggml_transpose(ctx, ggml_view_2d(ctx, eg.mel_in, L, hp.n_mels, eg.mel_in->nb[1], 0)));  // [n_mels, L]
+                ggml_transpose(ctx, ggml_view_2d(ctx, mel_input, L, hp.n_mels, mel_input->nb[1], 0)));  // [n_mels, L]
             mp = conv1d_taps(ctx, w.heads.wbh_mel_proj_w, mel_c, (hp.wbh_mel_kernel - 1) / 2, 1);       // [H, L]
         } else {
-            ggml_tensor * mel_l = ggml_cont(ctx, ggml_view_2d(ctx, eg.mel_in, L, hp.n_mels, eg.mel_in->nb[1], 0));
+            ggml_tensor * mel_l = ggml_cont(ctx, ggml_view_2d(ctx, mel_input, L, hp.n_mels, mel_input->nb[1], 0));
             mp = conf::conv_1d_f32(ctx, w.heads.wbh_mel_proj_w, ggml_reshape_3d(ctx, mel_l, L, hp.n_mels, 1), 1,
                                    (hp.wbh_mel_kernel - 1) / 2, 1);                    // [L, H, 1]
             mp = ggml_cont(ctx, ggml_transpose(ctx, ggml_reshape_2d(ctx, mp, L, H)));  // [H, L]

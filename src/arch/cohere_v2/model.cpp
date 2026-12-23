@@ -819,7 +819,30 @@ struct Encoded {
     int64_t            enc_us = 0;
 };
 
+void read_outputs(const EncoderGraph & eg, const HParams & hp, bool heads, Encoded & out) {
+    const int D = hp.dec_d_model;
+    out.enc_dec.resize(static_cast<size_t>(D) * out.T_valid);
+    ggml_backend_tensor_get(eg.enc_dec_out, out.enc_dec.data(), 0, out.enc_dec.size() * sizeof(float));
+    if (heads) {
+        out.ctc.resize(static_cast<size_t>(hp.ctc_n_classes) * out.T_full);
+        ggml_backend_tensor_get(eg.ctc_logits, out.ctc.data(), 0, out.ctc.size() * sizeof(float));
+        out.wbh.resize(static_cast<size_t>(2) * out.n_mel_valid);
+        ggml_backend_tensor_get(eg.wbh_logits, out.wbh.data(), 0, out.wbh.size() * sizeof(float));
+    } else {
+        out.ctc.clear();
+        out.wbh.clear();
+    }
+}
+
+struct GroupPiece {
+    EncoderGraph                    graph;
+    std::vector<float>              mel;
+    Encoded                         output;
+    std::vector<std::vector<float>> states;
+};
+
 struct EncodeOptions {
+    GroupPiece * group         = nullptr;
     bool         heads         = false;
     DumpLevel    dump          = DumpLevel::None;
     bool         long_form     = false;
@@ -887,13 +910,16 @@ transcribe_status encode_piece(CohereV2Session *     s,
                                          shape, 2, kTag);
     }
 
-    if (const auto st = new_compute_ctx(s, 65536, 32768); st != TRANSCRIBE_OK) {
-        return st;
+    if (!opt.group) {
+        if (const auto st = new_compute_ctx(s, 65536, 32768); st != TRANSCRIBE_OK) {
+            return st;
+        }
     }
     EncoderConfig cfg;
     if (m->pages) {
         cfg.first_paged = m->pages->resident;
     }
+    cfg.group        = opt.group != nullptr;
     cfg.n_mel_frames = T_mel;
     cfg.n_mel_valid  = out.n_mel_valid;
     if (opt.heads) {
@@ -937,6 +963,11 @@ transcribe_status encode_piece(CohereV2Session *     s,
     if (const auto st = ensure_sched(s, m); st != TRANSCRIBE_OK) {
         return st;
     }
+    if (opt.group) {
+        opt.group->graph = std::move(eg);
+        opt.group->mel.swap(s->mel_buf);
+        return TRANSCRIBE_OK;
+    }
     std::vector<float>     cos_tab, sin_tab;
     const bool             dump_rope = !opt.long_form && opt.dump >= DumpLevel::Full;
     const int64_t          t_enc0    = ggml_time_us();
@@ -969,18 +1000,7 @@ transcribe_status encode_piece(CohereV2Session *     s,
     }
 
     const int D = hp.dec_d_model;
-    out.enc_dec.resize(static_cast<size_t>(D) * out.T_valid);
-    ggml_backend_tensor_get(eg.enc_dec_out, out.enc_dec.data(), 0, out.enc_dec.size() * sizeof(float));
-    if (opt.heads) {
-        out.ctc.resize(static_cast<size_t>(hp.ctc_n_classes) * out.T_full);
-        ggml_backend_tensor_get(eg.ctc_logits, out.ctc.data(), 0, out.ctc.size() * sizeof(float));
-        out.wbh.resize(static_cast<size_t>(2) * out.n_mel_valid);
-        ggml_backend_tensor_get(eg.wbh_logits, out.wbh.data(), 0, out.wbh.size() * sizeof(float));
-    } else {
-        out.ctc.clear();
-        out.wbh.clear();
-    }
-
+    read_outputs(eg, hp, opt.heads, out);
     if (dump_rope) {
         const long long shape[2] = { out.T_full, hp.enc_head_dim };
         transcribe::debug::dump_host_f32("enc.rope.cos", cos_tab.data(), static_cast<long long>(cos_tab.size()), shape,
@@ -1553,6 +1573,68 @@ void log_alignment_errors(const std::vector<PieceResult> & pieces) {
 // Single utterance
 // ---------------------------------------------------------------------------
 
+transcribe_status encode_group(CohereV2Session *         s,
+                               CohereV2Model *           m,
+                               const float *             pcm,
+                               const ChunkSpan *         spans,
+                               std::vector<GroupPiece> & group,
+                               EncodeOptions             opt) {
+    if (auto st = new_compute_ctx(s, group.size() * 9000, 32768); st != TRANSCRIBE_OK) {
+        return st;
+    }
+    auto * graph = ggml_new_graph_custom(s->compute_ctx, 32768, false);
+    for (size_t i = 0; i < group.size(); i++) {
+        auto & piece = group[i];
+        opt.group    = &piece;
+        if (auto st = encode_piece(s, m, pcm + spans[i].start, spans[i].end - spans[i].start, opt, piece.output);
+            st != TRANSCRIBE_OK) {
+            return st;
+        }
+    }
+    const auto start      = ggml_time_us();
+    // Expand every piece up to the same boundary before entering the
+    // next block. Only the last piece triggers the slot swap.
+    auto &     boundaries = group.back().graph.page_inputs;
+    for (size_t page = 0; page < boundaries.size(); page++) {
+        for (auto & piece : group) {
+            ggml_build_forward_expand(graph, piece.graph.page_inputs[page]);
+        }
+    }
+    for (auto & piece : group) {
+        ggml_build_forward_expand(graph, piece.graph.states.front());
+    }
+    PageRun run(*m->pages, s->sched, boundaries);
+    auto    st = alloc_and_compute(
+        s, graph,
+        [&] {
+            for (auto & piece : group) {
+                ggml_backend_tensor_set(piece.graph.mel_in, piece.mel.data(), 0, piece.mel.size() * sizeof(float));
+                fill_encoder_inputs(piece.graph, m->hparams);
+            }
+        },
+        "group");
+    if (st != TRANSCRIBE_OK) {
+        return st;
+    }
+    if (run.status != TRANSCRIBE_OK) {
+        return run.status;
+    }
+    if (run.next != m->pages->offsets.size()) {
+        log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: missing grouped paging boundary", kTag);
+        return TRANSCRIBE_ERR_BACKEND;
+    }
+    for (auto & piece : group) {
+        for (auto * t : piece.graph.states) {
+            auto & state = piece.states.emplace_back(ggml_nelements(t));
+            ggml_backend_tensor_get(t, state.data(), 0, ggml_nbytes(t));
+        }
+    }
+    group.front().output.enc_us = ggml_time_us() - start;
+    log_msg(TRANSCRIBE_LOG_LEVEL_INFO, "group %zu pages %zu wait %lld us encode %lld us", group.size(), run.next,
+            (long long) run.wait_us, (long long) group.front().output.enc_us);
+    return TRANSCRIBE_OK;
+}
+
 // Transcribes one recording (chunked when long) into the session's result
 // slot. Returns OK, ABORTED (partial result kept), OUTPUT_TRUNCATED (result
 // kept), or an error.
@@ -1585,10 +1667,19 @@ transcribe_status transcribe_one(CohereV2Session * s,
     }
     const DumpLevel dump = allow_dumps ? rc.dump : DumpLevel::None;
 
-    std::vector<PieceResult> pieces;
-    bool                     aborted = false;
-    transcribe_status        err     = TRANSCRIBE_OK;
-    int64_t                  mel_us = 0, enc_us = 0, dec_us = 0;
+    std::vector<PieceResult>                            pieces;
+    bool                                                aborted = false;
+    transcribe_status                                   err     = TRANSCRIBE_OK;
+    int64_t                                             mel_us = 0, enc_us = 0, dec_us = 0;
+    // The per-piece projection and timestamp graphs must outlive decoder resets.
+    std::unique_ptr<ggml_context, decltype(&ggml_free)> grouped_ctx(nullptr, ggml_free);
+    std::vector<GroupPiece>                             group;
+    size_t                                              first       = 0;
+    // A group shares one pass over the paged weights. Keep short trailing
+    // slivers on the original path so partial-result handling stays local.
+    constexpr size_t                                    group_limit = 4;
+    const bool grouped = m->pages && spans.size() > 1 && dump == DumpLevel::None &&
+                         spans.back().end - spans.back().start >= size_t(2 * hp.fe_hop_length);
     for (size_t ci = 0; ci < spans.size(); ++ci) {
         if (s->poll_abort()) {
             aborted = true;
@@ -1608,7 +1699,38 @@ transcribe_status transcribe_one(CohereV2Session * s,
         eo.dump              = dump;
         eo.long_form         = long_form;
         eo.parity_suffix     = (!long_form && dump != DumpLevel::None) ? "" : nullptr;
-        transcribe_status st = encode_piece(s, m, pcm + sp.start, sp.end - sp.start, eo, enc);
+        transcribe_status st = TRANSCRIBE_OK;
+        if (grouped) {
+            if (ci == first + group.size()) {
+                group.clear();
+                grouped_ctx.reset();
+                first = ci;
+                group.resize(std::min(group_limit, spans.size() - ci));
+                st = encode_group(s, m, pcm, spans.data() + ci, group, eo);
+                grouped_ctx.reset(std::exchange(s->compute_ctx, nullptr));
+            }
+            if (st == TRANSCRIBE_OK) {
+                auto & piece = group[ci - first];
+                auto & eg    = piece.graph;
+                enc          = std::move(piece.output);
+                const auto t = ggml_time_us();
+                st           = alloc_and_compute(
+                    s, eg.graph,
+                    [&] {
+                        for (size_t i = 0; i < eg.tail_inputs.size(); i++) {
+                            auto & data = i < piece.states.size() ? piece.states[i] : piece.mel;
+                            ggml_backend_tensor_set(eg.tail_inputs[i], data.data(), 0, data.size() * sizeof(float));
+                        }
+                    },
+                    "tail");
+                if (st == TRANSCRIBE_OK) {
+                    read_outputs(eg, hp, eo.heads, enc);
+                }
+                enc.enc_us += ggml_time_us() - t;
+            }
+        } else {
+            st = encode_piece(s, m, pcm + sp.start, sp.end - sp.start, eo, enc);
+        }
         if (st == TRANSCRIBE_ERR_INVALID_ARG && long_form && pieces.size() > 0) {
             // A trailing sliver shorter than two mel frames: nothing to
             // transcribe (the reference would feed NaN features).
