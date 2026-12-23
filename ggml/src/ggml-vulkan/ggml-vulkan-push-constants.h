@@ -24,6 +24,8 @@ struct vk_mat_mat_push_constants {
     uint32_t broadcast3_mp;
     uint32_t div_Ls0;
     uint32_t div_Ls1;
+    uint64_t bias = 0;
+    uint64_t residual = 0;
 };
 
 struct vk_mat_mat_stream_k_fixup_push_constants {

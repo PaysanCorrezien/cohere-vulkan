@@ -461,13 +461,14 @@ EncoderGraph build_encoder_graph(ggml_context * ctx, const Weights & w, const HP
                 ct               = ggml_pad_ext(ctx, ct, kp, kp, 0, 0, 0, 0, 0, 0);
                 ct               = ggml_reshape_3d(ctx, ct, T + 2 * kp, d, 1);
                 y                = ggml_ssm_conv(ctx, ct, ggml_reshape_2d(ctx, b.conv_dw_w, hp.enc_conv_kernel, d));
-                y                = ggml_reshape_2d(ctx, y, d, T);
             }
             if (b.conv_dw_b != nullptr) {
                 y = ggml_add(ctx, y, b.conv_dw_b);
             }
             // BatchNorm1d (eval): x * alpha + beta.
-            y = ggml_add(ctx, ggml_mul(ctx, y, b.conv_bn_alpha), b.conv_bn_beta);
+            if (b.conv_bn_alpha) {
+                y = ggml_add(ctx, ggml_mul(ctx, y, b.conv_bn_alpha), b.conv_bn_beta);
+            }
             y = ggml_silu(ctx, y);
             y = bd.linear(y, b.conv_pw2_w, b.conv_pw2_b);
             if (det) {

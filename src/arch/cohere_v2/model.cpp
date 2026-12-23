@@ -272,7 +272,30 @@ transcribe_status prepare_batch_norm(CohereV2Model & m) {
             alpha[c]           = invstd * w[c];
             beta[c]            = bias[c] - rm[c] * alpha[c];
         }
-        ggml_backend_tensor_set(b.conv_bn_alpha, alpha.data(), 0, nb);
+        // Adapter export has completed. Only mutate writable device tensors, including
+        // the depthwise kernels kept resident by the paged loader.
+        if (m.plan.primary_kind == transcribe::BackendKind::Vulkan && b.conv_dw_w->type == GGML_TYPE_F32 &&
+            !m.weight_storage.is_mapped(b.conv_dw_w)) {
+            const int          taps = m.hparams.enc_conv_kernel;
+            std::vector<float> kernel(size_t(d) * taps);
+            ggml_backend_tensor_get(b.conv_dw_w, kernel.data(), 0, kernel.size() * sizeof(float));
+            if (b.conv_dw_b) {
+                ggml_backend_tensor_get(b.conv_dw_b, bias.data(), 0, nb);
+            }
+            for (int c = 0; c < d; ++c) {
+                for (int j = 0; j < taps; ++j) {
+                    kernel[c * taps + j] *= alpha[c];
+                }
+                if (b.conv_dw_b) {
+                    beta[c] += bias[c] * alpha[c];
+                }
+            }
+            ggml_backend_tensor_set(b.conv_dw_w, kernel.data(), 0, kernel.size() * sizeof(float));
+            b.conv_dw_b     = b.conv_bn_beta;
+            b.conv_bn_alpha = nullptr;
+        } else {
+            ggml_backend_tensor_set(b.conv_bn_alpha, alpha.data(), 0, nb);
+        }
         ggml_backend_tensor_set(b.conv_bn_beta, beta.data(), 0, nb);
     }
     return TRANSCRIBE_OK;

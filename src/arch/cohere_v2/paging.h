@@ -96,7 +96,9 @@ struct EncoderPages {
                 }
                 sizes[page] = start - offsets[page] + bytes;
                 // Batch norm is folded once at load, before any page is present.
-                if (!std::strstr(t->name, ".conv.bn.")) {
+                const bool fold_depthwise =
+                    m.plan.primary_kind == transcribe::BackendKind::Vulkan && std::strstr(t->name, ".conv.depthwise.");
+                if (!std::strstr(t->name, ".conv.bn.") && !fold_depthwise) {
                     if (promote && (t->type == GGML_TYPE_F16 || t->type == GGML_TYPE_BF16)) {
                         log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "cohere_v2: CPU paging cannot promote %s", t->name);
                         return TRANSCRIBE_ERR_INVALID_ARG;
