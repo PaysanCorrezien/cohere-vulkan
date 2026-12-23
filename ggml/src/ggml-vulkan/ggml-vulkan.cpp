@@ -6561,7 +6561,10 @@ static vk_command_buffer* ggml_vk_get_or_create_cmd_buffer(vk_device& device, vk
 static vk_submission ggml_vk_begin_submission(vk_device& device, vk_command_pool& p, bool one_time = true) {
     vk_submission s;
     s.buffer = ggml_vk_get_or_create_cmd_buffer(device, p);
-    if (ggml_vk_tl_capture) {
+    // On NVIDIA 620, repeatedly recording single-use batches grows driver-private
+    // memory even with fixed buffers. Simultaneous-use avoids that growth;
+    // omitting the one-time hint alone does not. Submission order stays the same.
+    if (ggml_vk_tl_capture || (one_time && device->driver_id == vk::DriverId::eNvidiaProprietary)) {
         s.buffer->buf.begin({ vk::CommandBufferUsageFlagBits::eSimultaneousUse });
     } else if (one_time) {
         s.buffer->buf.begin({ vk::CommandBufferUsageFlagBits::eOneTimeSubmit });
