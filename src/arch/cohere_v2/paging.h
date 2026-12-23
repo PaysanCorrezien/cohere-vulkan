@@ -1,6 +1,7 @@
 #pragma once
 
 #include "cohere_v2.h"
+#include "encoder.h"
 #include "ggml-alloc.h"
 #include "gguf.h"
 #ifdef GGML_USE_VULKAN
@@ -35,9 +36,10 @@ struct EncoderPages {
     ggml_backend_buffer_t slot_buffers[2]{};
     void *                mapped[2]{};
 
-    // Reserve room for each piece's block nodes and their leaves. Groups
-    // of up to four fit the normal single-piece scheduler budget.
-    size_t graph_capacity() const { return std::max<size_t>(32768, group_limit * 8192); }
+    // The pieces share the same weight leaves.
+    size_t graph_capacity(const HParams & hp) const {
+        return encoder_graph_capacity(hp) + (group_limit - 1) * (1024 + 96 * static_cast<size_t>(hp.enc_n_layers));
+    }
 
     ~EncoderPages() {
         for (auto & slot : slot_buffers) {

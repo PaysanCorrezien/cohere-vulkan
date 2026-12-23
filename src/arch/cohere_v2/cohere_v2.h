@@ -116,6 +116,7 @@ struct CohereV2Model final : public transcribe_model {
 };
 
 struct CohereV2Session final : public transcribe_session {
+    size_t                                scheduler_capacity = 0;
     std::vector<float>                    mel_buf;
     // Decoder caches, reused across runs / chunks (index = batch stream).
     std::vector<std::unique_ptr<KvCache>> caches;

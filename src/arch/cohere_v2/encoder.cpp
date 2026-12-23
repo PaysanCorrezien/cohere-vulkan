@@ -233,7 +233,7 @@ EncoderGraph build_encoder_graph(ggml_context * ctx, const Weights & w, const HP
     const int nh    = hp.enc_n_heads;
     const int hd    = hp.enc_head_dim;
 
-    eg.graph = ggml_new_graph_custom(ctx, cfg.group ? 2048 : 32768, false);
+    eg.graph = ggml_new_graph_custom(ctx, cfg.group ? 2048 : encoder_graph_capacity(hp), false);
 
     eg.mel_in = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, T_mel, hp.n_mels);
     ggml_set_name(eg.mel_in, "enc.mel.in");

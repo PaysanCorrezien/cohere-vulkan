@@ -881,11 +881,23 @@ transcribe_status new_compute_ctx(CohereV2Session * s, size_t n_tensors, size_t 
     return s->compute_ctx != nullptr ? TRANSCRIBE_OK : TRANSCRIBE_ERR_OOM;
 }
 
-transcribe_status ensure_sched(CohereV2Session * s, CohereV2Model * m) {
+size_t scheduler_capacity(const CohereV2Model * m, size_t streams) {
+    const auto & hp      = m->hparams;
+    const auto   encoder = m->pages ? m->pages->graph_capacity(hp) : encoder_graph_capacity(hp);
+    const size_t steps   = streams > 1 ? streams : static_cast<size_t>(decode_unroll(m));
+    const auto   decoder = std::min<size_t>(32768, 1024 + 80 * static_cast<size_t>(hp.dec_n_layers) * steps);
+    return std::max(encoder, decoder);
+}
+
+transcribe_status ensure_sched(CohereV2Session * s, CohereV2Model * m, size_t streams = 1) {
+    const size_t capacity = scheduler_capacity(m, streams);
+    if (s->sched && s->scheduler_capacity < capacity) {
+        safe_sched_free(std::exchange(s->sched, nullptr));
+    }
     if (s->sched == nullptr) {
+        s->scheduler_capacity = capacity;
         s->sched = ggml_backend_sched_new(m->plan.scheduler_list.data(), nullptr,
-                                          static_cast<int>(m->plan.scheduler_list.size()),
-                                          m->pages ? m->pages->graph_capacity() : 32768, false, true);
+                                          static_cast<int>(m->plan.scheduler_list.size()), capacity, false, true);
         if (s->sched == nullptr) {
             log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: ggml_backend_sched_new failed", kTag);
             return TRANSCRIBE_ERR_BACKEND;
@@ -1110,7 +1122,8 @@ transcribe_status encode_piece(CohereV2Session *     s,
     }
 
     if (!opt.group) {
-        if (const auto st = new_compute_ctx(s, 65536, 32768); st != TRANSCRIBE_OK) {
+        if (const auto st = new_compute_ctx(s, 2 * encoder_graph_capacity(hp), encoder_graph_capacity(hp));
+            st != TRANSCRIBE_OK) {
             return st;
         }
     }
@@ -1371,7 +1384,7 @@ transcribe_status decode_streams(CohereV2Session *                    s,
     const bool                   single = (B == 1);
     outs.assign(B, StreamOut{});
 
-    if (const auto st = ensure_sched(s, m); st != TRANSCRIBE_OK) {
+    if (const auto st = ensure_sched(s, m, encs.size()); st != TRANSCRIBE_OK) {
         return st;
     }
     std::vector<DecStream> streams(B);
@@ -1988,7 +2001,7 @@ transcribe_status encode_group(CohereV2Session *         s,
                                const ChunkSpan *         spans,
                                std::vector<GroupPiece> & group,
                                EncodeOptions             opt) {
-    const size_t capacity = m->pages->graph_capacity();
+    const size_t capacity = m->pages->graph_capacity(m->hparams);
     if (auto st = new_compute_ctx(s, group.size() * 9000, capacity); st != TRANSCRIBE_OK) {
         return st;
     }

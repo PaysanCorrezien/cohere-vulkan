@@ -33,6 +33,12 @@ int subsample_stage(int l, const HParams & hp);
 // Subsampled length after all stages.
 int subsample_length(int l, const HParams & hp);
 
+// Nodes and leaves for an unpacked block, plus tiled subsampling, masks,
+// projection and the optional draft or timestamp heads.
+inline size_t encoder_graph_capacity(const HParams & hp) {
+    return 2048 + 128 * static_cast<size_t>(hp.enc_n_layers);
+}
+
 struct EncoderConfig {
     ggml_context * draft        = nullptr;
     bool           group        = false;
