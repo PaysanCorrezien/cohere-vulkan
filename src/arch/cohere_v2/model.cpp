@@ -946,15 +946,53 @@ struct GroupPiece {
     std::vector<std::vector<float>> states;
 };
 
+transcribe_status extract_mel(CohereV2Model * m, const float * pcm, size_t count, std::vector<float> & buf) {
+    int bins = 0, frames = 0;
+    if (auto st = m->mel->compute(pcm, count, buf, bins, frames); st != TRANSCRIBE_OK) {
+        return st;
+    }
+    const auto & hp    = m->hparams;
+    const int    valid = static_cast<int>(count / hp.fe_hop_length);
+    return bins == hp.n_mels && frames == m->mel->n_frames_for(count) && frames == valid + 1 ? TRANSCRIBE_OK :
+                                                                                               TRANSCRIBE_ERR_BACKEND;
+}
+
+struct MelLookahead {
+    const float *                  pcm;
+    const std::vector<ChunkSpan> & spans;
+    size_t                         next = 0;
+    std::vector<float>             buffer;
+    // Destroy first so early returns join the worker before releasing its buffer.
+    std::future<transcribe_status> pending;
+
+    void start(CohereV2Model * m) {
+        if (next >= spans.size()) {
+            return;
+        }
+        const auto   span  = spans[next];
+        const size_t count = span.end - span.start;
+        if (count < size_t(2 * m->hparams.fe_hop_length)) {
+            return;
+        }
+        try {
+            pending = std::async(std::launch::async,
+                                 [this, m, span, count] { return extract_mel(m, pcm + span.start, count, buffer); });
+        } catch (const std::system_error &) {
+            // The next piece can still compute its own mel.
+        }
+    }
+};
+
 struct EncodeOptions {
-    bool         draft         = false;
-    GroupPiece * group         = nullptr;
-    bool         heads         = false;
-    DumpLevel    dump          = DumpLevel::None;
-    bool         long_form     = false;
+    MelLookahead * ahead         = nullptr;
+    bool           draft         = false;
+    GroupPiece *   group         = nullptr;
+    bool           heads         = false;
+    DumpLevel      dump          = DumpLevel::None;
+    bool           long_form     = false;
     // Batch parity dumps: "" = single path (dec.enc_out, wbh.logits),
     // ".b<i>" = batched utterance i; nullptr = none.
-    const char * parity_suffix = nullptr;
+    const char *   parity_suffix = nullptr;
 };
 
 transcribe_status encode_piece(CohereV2Session *     s,
@@ -975,31 +1013,36 @@ transcribe_status encode_piece(CohereV2Session *     s,
     const int T_mel       = m->mel->n_frames_for(n_samples);
     int64_t   mel_end     = 0;
     auto      compute_mel = [&]() {
-        const int64_t start  = ggml_time_us();
-        int           n_mels = 0, frames = 0;
-        const auto    st = m->mel->compute(pcm, n_samples, s->mel_buf, n_mels, frames);
-        mel_end          = ggml_time_us();
-        out.mel_us       = mel_end - start;
-        if (st != TRANSCRIBE_OK) {
-            return st;
-        }
-        return n_mels == hp.n_mels && frames == T_mel && frames == out.n_mel_valid + 1 ? TRANSCRIBE_OK :
-                                                                                         TRANSCRIBE_ERR_BACKEND;
+        const int64_t start = ggml_time_us();
+        const auto    st    = extract_mel(m, pcm, n_samples, s->mel_buf);
+        mel_end             = ggml_time_us();
+        out.mel_us          = mel_end - start;
+        return st;
     };
     // Graph shapes depend on the sample count alone. Join before the first
     // upload, while the scheduler and backend stay on the calling thread.
     std::future<transcribe_status> pending;
 #ifndef TRANSCRIBE_ENABLE_VALIDATION_HOOKS
-    if (m->plan.primary_kind == transcribe::BackendKind::Vulkan && !m->pages && !opt.group &&
-        opt.dump == DumpLevel::None && n_samples >= static_cast<size_t>(hp.fe_sample_rate)) {
+    const bool prefetched = opt.ahead && opt.ahead->pending.valid();
+    if (prefetched) {
+        const auto start = ggml_time_us();
+        if (auto st = opt.ahead->pending.get(); st != TRANSCRIBE_OK) {
+            return st;
+        }
+        opt.ahead->buffer.swap(s->mel_buf);
+        out.mel_us = ggml_time_us() - start;
+    } else if (m->plan.primary_kind == transcribe::BackendKind::Vulkan && !m->pages && !opt.group &&
+               opt.dump == DumpLevel::None && n_samples >= static_cast<size_t>(hp.fe_sample_rate)) {
         try {
             pending = std::async(std::launch::async, compute_mel);
         } catch (const std::system_error &) {
             // Thread creation failed. Use the synchronous path below.
         }
     }
+#else
+    constexpr bool prefetched = false;
 #endif
-    if (!pending.valid()) {
+    if (!prefetched && !pending.valid()) {
         if (const auto st = compute_mel(); st != TRANSCRIBE_OK) {
             log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: mel frontend failed (%s)", kTag, transcribe_status_string(st));
             return st;
@@ -1109,6 +1152,9 @@ transcribe_status encode_piece(CohereV2Session *     s,
             s, eg.graph,
             [&]() {
                 ggml_backend_tensor_set(eg.mel_in, s->mel_buf.data(), 0, s->mel_buf.size() * sizeof(float));
+                if (opt.ahead) {
+                    opt.ahead->start(m);
+                }
                 fill_encoder_inputs(eg, hp, dump_rope ? &cos_tab : nullptr, dump_rope ? &sin_tab : nullptr);
             },
             "encoder", &pending);
@@ -2013,8 +2059,9 @@ transcribe_status transcribe_one(CohereV2Session * s,
     // A group shares one pass over the paged weights. Keep short trailing
     // slivers on the original path so partial-result handling stays local.
     const size_t                                        group_limit = m->pages ? m->pages->group_limit : 1;
-    const bool grouped = group_limit > 1 && spans.size() > 1 && dump == DumpLevel::None &&
-                         spans.back().end - spans.back().start >= size_t(2 * hp.fe_hop_length);
+    const bool   grouped = group_limit > 1 && spans.size() > 1 && dump == DumpLevel::None &&
+                           spans.back().end - spans.back().start >= size_t(2 * hp.fe_hop_length);
+    MelLookahead ahead{ pcm, spans, 0, {}, {} };
     for (size_t ci = 0; ci < spans.size(); ++ci) {
         if (s->poll_abort()) {
             aborted = true;
@@ -2029,6 +2076,13 @@ transcribe_status transcribe_one(CohereV2Session * s,
         }
         Encoded       enc;
         EncodeOptions eo;
+#ifndef TRANSCRIBE_ENABLE_VALIDATION_HOOKS
+        if (!m->pages && spans.size() > 1 && dump == DumpLevel::None &&
+            m->plan.primary_kind == transcribe::BackendKind::Vulkan) {
+            ahead.next = ci + 1;
+            eo.ahead   = &ahead;
+        }
+#endif
         eo.draft             = rc.draft;
         eo.heads             = rc.want_words() || (m->caps.max_timestamp_kind == TRANSCRIBE_TIMESTAMPS_WORD &&
                                                    dump >= (long_form ? DumpLevel::Decoder : DumpLevel::Light));
