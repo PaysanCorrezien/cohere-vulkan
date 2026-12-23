@@ -34,6 +34,7 @@ int subsample_stage(int l, const HParams & hp);
 int subsample_length(int l, const HParams & hp);
 
 struct EncoderConfig {
+    int       first_paged  = -1;
     int       n_mel_frames = 0;      // T_mel
     int       n_mel_valid  = 0;      // L
     bool      heads        = false;  // CTC + boundary heads
@@ -56,7 +57,8 @@ struct EncoderConfig {
 };
 
 struct EncoderGraph {
-    ggml_cgraph * graph = nullptr;
+    std::vector<ggml_tensor *> page_inputs;
+    ggml_cgraph *              graph = nullptr;
 
     // Inputs (host-filled after allocation).
     ggml_tensor *              mel_in    = nullptr;  // [T_mel, n_mels]

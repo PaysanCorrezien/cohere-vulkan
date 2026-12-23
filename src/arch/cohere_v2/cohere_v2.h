@@ -106,7 +106,8 @@ struct CohereV2Model final : public transcribe_model {
 
     std::optional<transcribe::MelFrontend> mel;
 
-    CohereV2Model() = default;
+    std::unique_ptr<struct EncoderPages> pages;
+    CohereV2Model();
     ~CohereV2Model() override;
 };
 

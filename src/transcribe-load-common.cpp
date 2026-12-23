@@ -774,7 +774,7 @@ transcribe_status stream_tensor_data(const std::string &   path,
     // embedding), on top of ours.
     constexpr size_t k_stage_chunk = size_t(2) << 20;
 
-    const size_t         data_offset = gguf_get_data_offset(gguf_data);
+    const size_t               data_offset = gguf_get_data_offset(gguf_data);
     std::unique_ptr<uint8_t[]> staging;
 
     for (ggml_tensor * t = ggml_get_first_tensor(ctx_meta); t != nullptr; t = ggml_get_next_tensor(ctx_meta, t)) {

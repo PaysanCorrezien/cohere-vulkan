@@ -351,6 +351,9 @@ EncoderGraph build_encoder_graph(ggml_context * ctx, const Weights & w, const HP
     ggml_tensor * wbh_src = nullptr;
 
     for (int il = 0; il < hp.enc_n_layers; ++il) {
+        if (cfg.first_paged >= 0 && il >= cfg.first_paged) {
+            eg.page_inputs.push_back(x);
+        }
         const EncBlock & b   = w.blocks[il];
         const bool       det = detail[il] && bd.keep(DumpLevel::Full);
         char             pfx[48];
@@ -401,11 +404,11 @@ EncoderGraph build_encoder_graph(ggml_context * ctx, const Weights & w, const HP
                 k = bd.rope(bd.rms(k, b.attn_k_norm), cos3, sin3);
             }
 
-            ggml_tensor * Q  = ggml_permute(ctx, q, 0, 2, 1, 3);                  // [hd, T, H]
-            ggml_tensor * K  = ggml_permute(ctx, k, 0, 2, 1, 3);                  // [hd, T, H]
-            ggml_tensor * o  = nullptr;
+            ggml_tensor * Q = ggml_permute(ctx, q, 0, 2, 1, 3);  // [hd, T, H]
+            ggml_tensor * K = ggml_permute(ctx, k, 0, 2, 1, 3);  // [hd, T, H]
+            ggml_tensor * o = nullptr;
             if (cfg.flash_attn) {
-                ggml_tensor * V    = ggml_permute(ctx, v, 0, 2, 1, 3);  // [hd, T, H]
+                ggml_tensor * V    = ggml_permute(ctx, v, 0, 2, 1, 3);                               // [hd, T, H]
                 ggml_tensor * mask = eg.attn_mask ? ggml_cast(ctx, eg.attn_mask, GGML_TYPE_F16) : nullptr;
                 o                  = ggml_flash_attn_ext(ctx, Q, K, V, mask, kq_scale, 0.0f, 0.0f);  // [hd, H, T]
                 ggml_prec_set_acc(o, GGML_PREC_F32);
@@ -416,8 +419,8 @@ EncoderGraph build_encoder_graph(ggml_context * ctx, const Weights & w, const HP
                 o                = ggml_mul_mat(ctx, Vt, kq);                         // [hd, T_q, H]
                 o                = ggml_cont(ctx, ggml_permute(ctx, o, 0, 2, 1, 3));  // [hd, H, T]
             }
-            o                = ggml_reshape_2d(ctx, o, d, T);
-            o                = bd.linear(o, b.attn_out_w, b.attn_out_b);
+            o = ggml_reshape_2d(ctx, o, d, T);
+            o = bd.linear(o, b.attn_out_w, b.attn_out_b);
             if (det) {
                 bd.dump(o, P + ".attn.out");
             }

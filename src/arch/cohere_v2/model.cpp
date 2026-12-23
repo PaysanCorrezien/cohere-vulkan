@@ -15,6 +15,7 @@
 #include "ggml.h"
 #include "gguf.h"
 #include "longform.h"
+#include "paging.h"
 #include "text.h"
 #include "transcribe-arch.h"
 #include "transcribe-backend.h"
@@ -52,7 +53,10 @@ extern const Arch arch;
 static_assert(std::is_base_of_v<transcribe_model, CohereV2Model>);
 static_assert(std::is_base_of_v<transcribe_session, CohereV2Session>);
 
+CohereV2Model::CohereV2Model() = default;
+
 CohereV2Model::~CohereV2Model() {
+    pages.reset();
     if (f32_ctx != nullptr) {
         ggml_free(f32_ctx);
         f32_ctx = nullptr;
@@ -517,9 +521,9 @@ transcribe_status load_weights(Loader & loader, const transcribe_model_load_para
         st != TRANSCRIBE_OK) {
         return st;
     }
-    m->backend         = ggml_backend_name(m->plan.primary);
-    m->primary_backend = m->plan.primary;
-    const char * adapter = (params != nullptr) ? params->adapter_path : nullptr;
+    m->backend                           = ggml_backend_name(m->plan.primary);
+    m->primary_backend                   = m->plan.primary;
+    const char *                 adapter = (params != nullptr) ? params->adapter_path : nullptr;
     transcribe_model_load_params owned_params{};
     if (adapter != nullptr && adapter[0] != '\0') {
         // Merging writes the weights in place: they must live in an owned
@@ -531,8 +535,28 @@ transcribe_status load_weights(Loader & loader, const transcribe_model_load_para
         owned_params.no_mmap = true;
         params               = &owned_params;
     }
-    if (const auto st = load_common::load_weights(loader.path(), gguf_data.get(), m->ctx_meta, m->plan, params, kTag,
-                                                  m->weight_storage);
+    int resident = m->hparams.enc_n_layers;
+    if (const char * value = std::getenv("TRANSCRIBE_COHERE_V2_RESIDENT_BLOCKS"); value && *value) {
+        const auto end    = value + std::strlen(value);
+        const auto result = std::from_chars(value, end, resident);
+        if (result.ec != std::errc{} || result.ptr != end || resident < 0) {
+            log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: expected a nonnegative resident block count", kTag);
+            return TRANSCRIBE_ERR_INVALID_ARG;
+        }
+    }
+    if (resident < m->hparams.enc_n_layers) {
+        if ((adapter && *adapter) ||
+            (m->plan.primary_kind != BackendKind::Vulkan && m->plan.primary_kind != BackendKind::Cpu)) {
+            log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: paging requires Vulkan or CPU and no adapter", kTag);
+            return TRANSCRIBE_ERR_INVALID_ARG;
+        }
+        m->pages           = std::make_unique<EncoderPages>();
+        m->pages->resident = resident;
+        m->pages->promote  = promotes_weights(*m);
+    }
+    if (const auto st = m->pages ? m->pages->load(*m, loader.path(), gguf_data.get()) :
+                                   load_common::load_weights(loader.path(), gguf_data.get(), m->ctx_meta, m->plan,
+                                                             params, kTag, m->weight_storage);
         st != TRANSCRIBE_OK) {
         return st;
     }
@@ -867,6 +891,9 @@ transcribe_status encode_piece(CohereV2Session *     s,
         return st;
     }
     EncoderConfig cfg;
+    if (m->pages) {
+        cfg.first_paged = m->pages->resident;
+    }
     cfg.n_mel_frames = T_mel;
     cfg.n_mel_valid  = out.n_mel_valid;
     if (opt.heads) {
@@ -874,9 +901,9 @@ transcribe_status encode_piece(CohereV2Session *     s,
             return st;
         }
     }
-    cfg.heads        = opt.heads;
-    cfg.dump_level   = opt.dump;
-    cfg.long_form    = opt.long_form;
+    cfg.heads      = opt.heads;
+    cfg.dump_level = opt.dump;
+    cfg.long_form  = opt.long_form;
     {
         using transcribe::BackendKind;
         const BackendKind k = m->plan.primary_kind;
@@ -885,7 +912,7 @@ transcribe_status encode_piece(CohereV2Session *     s,
         cfg.gpu = cfg.metal || k == BackendKind::Vulkan || k == BackendKind::Cuda || k == BackendKind::Rocm ||
                   k == BackendKind::Sycl || k == BackendKind::OtherGpu;
     }
-    cfg.dw_direct   = cfg.gpu || m->quantized_weights;
+    cfg.dw_direct = cfg.gpu || m->quantized_weights;
     {
         // On by default on GPUs; TRANSCRIBE_COHERE_V2_ENC_ROPE_EXT=0 keeps the
         // table form.
@@ -910,9 +937,13 @@ transcribe_status encode_piece(CohereV2Session *     s,
     if (const auto st = ensure_sched(s, m); st != TRANSCRIBE_OK) {
         return st;
     }
-    std::vector<float> cos_tab, sin_tab;
-    const bool         dump_rope = !opt.long_form && opt.dump >= DumpLevel::Full;
-    const int64_t      t_enc0    = ggml_time_us();
+    std::vector<float>     cos_tab, sin_tab;
+    const bool             dump_rope = !opt.long_form && opt.dump >= DumpLevel::Full;
+    const int64_t          t_enc0    = ggml_time_us();
+    std::optional<PageRun> paging;
+    if (m->pages) {
+        paging.emplace(*m->pages, s->sched, eg.page_inputs);
+    }
     if (const auto st = alloc_and_compute(
             s, eg.graph,
             [&]() {
@@ -924,6 +955,18 @@ transcribe_status encode_piece(CohereV2Session *     s,
         return st;
     }
     out.enc_us = ggml_time_us() - t_enc0;
+    if (paging) {
+        if (paging->status != TRANSCRIBE_OK) {
+            return paging->status;
+        }
+        if (paging->next != m->pages->offsets.size()) {
+            log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: missing encoder paging boundary", kTag);
+            return TRANSCRIBE_ERR_BACKEND;
+        }
+        log_msg(TRANSCRIBE_LOG_LEVEL_INFO, "%s: paged %zu blocks, waited %lld us of %lld us", kTag, paging->next,
+                (long long) paging->wait_us, (long long) out.enc_us);
+        paging.reset();
+    }
 
     const int D = hp.dec_d_model;
     out.enc_dec.resize(static_cast<size_t>(D) * out.T_valid);
@@ -1234,7 +1277,7 @@ transcribe_status decode_streams(CohereV2Session *                    s,
                     return TRANSCRIBE_ERR_OOM;
                 }
             }
-            dg = sg;
+            dg                          = sg;
             static const bool step_prof = std::getenv("TRANSCRIBE_EXP_STEP_PROF") != nullptr;
             const auto        tp0       = std::chrono::steady_clock::now();
             fill_static_step_inputs(dg, hp, act, toks);
@@ -1245,11 +1288,13 @@ transcribe_status decode_streams(CohereV2Session *                    s,
                 return TRANSCRIBE_ERR_BACKEND;
             }
             if (step_prof) {
-                const auto tp2 = std::chrono::steady_clock::now();
+                const auto           tp2 = std::chrono::steady_clock::now();
                 std::vector<int32_t> probe(static_cast<size_t>(nb));
                 ggml_backend_tensor_get(dg.step_argmax.back(), probe.data(), 0, probe.size() * sizeof(int32_t));
                 const auto tp3 = std::chrono::steady_clock::now();
-                auto us = [](auto a, auto b) { return std::chrono::duration<double, std::micro>(b - a).count(); };
+                auto       us  = [](auto a, auto b) {
+                    return std::chrono::duration<double, std::micro>(b - a).count();
+                };
                 std::fprintf(stderr, "step-prof: fill %.0f compute %.0f get %.0f us splits %d nodes %d steps %zu\n",
                              us(tp0, tp1), us(tp1, tp2), us(tp2, tp3), ggml_backend_sched_get_n_splits(s->sched),
                              ggml_graph_n_nodes(dg.graph), dg.step_argmax.size());
@@ -1560,9 +1605,9 @@ transcribe_status transcribe_one(CohereV2Session * s,
         EncodeOptions eo;
         eo.heads             = rc.want_words() || (m->caps.max_timestamp_kind == TRANSCRIBE_TIMESTAMPS_WORD &&
                                                    dump >= (long_form ? DumpLevel::Decoder : DumpLevel::Light));
-        eo.dump          = dump;
-        eo.long_form     = long_form;
-        eo.parity_suffix = (!long_form && dump != DumpLevel::None) ? "" : nullptr;
+        eo.dump              = dump;
+        eo.long_form         = long_form;
+        eo.parity_suffix     = (!long_form && dump != DumpLevel::None) ? "" : nullptr;
         transcribe_status st = encode_piece(s, m, pcm + sp.start, sp.end - sp.start, eo, enc);
         if (st == TRANSCRIBE_ERR_INVALID_ARG && long_form && pieces.size() > 0) {
             // A trailing sliver shorter than two mel frames: nothing to
