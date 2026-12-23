@@ -324,12 +324,14 @@ const Preset kPresets[] = {
     // paid on tensors that couldn't be K-quantized anyway.
     { "Q6_K", GGML_TYPE_Q6_K, GGML_TYPE_Q8_0, GGML_TYPE_Q6_K, GGML_TYPE_COUNT, GGML_TYPE_F32, GGML_TYPE_F16,
      GGML_TYPE_F32, /*MOSTLY_Q6_K*/ 18 },
-    // The trailing column is linear_ffn_down (family-scoped bump, see
-    // is_bumped_ffn_down): one step above linear_main.
+    // Optional trailing columns: linear_ffn_down (family-scoped bump, see
+    // is_bumped_ffn_down) and linear_encoder (including encoder FFN down).
     { "Q5_K_M", GGML_TYPE_Q5_K, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_Q6_K, GGML_TYPE_F32, GGML_TYPE_F16,
      GGML_TYPE_F32, /*MOSTLY_Q5_K_M*/ 17, GGML_TYPE_Q6_K },
     { "Q4_K_M", GGML_TYPE_Q4_K, GGML_TYPE_Q8_0, GGML_TYPE_Q8_0, GGML_TYPE_Q6_K, GGML_TYPE_F32, GGML_TYPE_F16,
      GGML_TYPE_F32, /*MOSTLY_Q4_K_M*/ 15, GGML_TYPE_Q5_K },
+    { "Q3_K_M", GGML_TYPE_Q4_K, GGML_TYPE_Q8_0, GGML_TYPE_Q4_K, GGML_TYPE_Q6_K, GGML_TYPE_F32, GGML_TYPE_F16,
+     GGML_TYPE_F32, /*MOSTLY_Q3_K_M*/ 12, GGML_TYPE_Q5_K, GGML_TYPE_Q3_K },
 };
 
 constexpr size_t kPresetCount = sizeof(kPresets) / sizeof(kPresets[0]);
@@ -359,7 +361,7 @@ namespace {
 // Cohere Transcribe 2.0 (cohere_v2): the SwiGLU FFN down projection,
 // encoder (enc.blocks.N.ff{1,2}.down_proj.weight) and decoder
 // (dec.blocks.N.ffn.down_proj.weight), gets the preset's linear_ffn_down
-// (one step above linear_main in the _M recipes, every layer). Cohere's
+// unless linear_encoder sets the encoder precision separately. Cohere's
 // handover: down_proj is the most quant-sensitive weight; the bump cut
 // the 2B Q4_K_M loss from +0.19 to +0.03 WER for ~+5% size. Scoped by
 // general.architecture AND name, so no other family's output changes
@@ -424,8 +426,12 @@ ggml_type resolve_target_type(const Preset & preset, const std::string & name, i
                 // 5.23% with these 6 tensors at Q8_0, +2.75 MB).
                 const bool is_stage_proj = starts_with(name, "enc.stages.") && !contains(name, ".layers.") &&
                                            (ends_with(name, ".proj.weight") || ends_with(name, ".proj_out.weight"));
-                ggml_type  target        = (is_attn_out || is_stage_proj) ? preset.linear_attn_out : preset.linear_main;
-                if (preset.linear_ffn_down != GGML_TYPE_COUNT && is_bumped_ffn_down(arch, name)) {
+                ggml_type  target        = preset.linear_main;
+                if (is_attn_out || is_stage_proj) {
+                    target = preset.linear_attn_out;
+                } else if (preset.linear_encoder != GGML_TYPE_COUNT && starts_with(name, "enc.")) {
+                    target = preset.linear_encoder;
+                } else if (preset.linear_ffn_down != GGML_TYPE_COUNT && is_bumped_ffn_down(arch, name)) {
                     target = preset.linear_ffn_down;
                 }
                 // Fall back when inner dim doesn't divide the chosen

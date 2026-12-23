@@ -27,7 +27,7 @@ build/bin/transcribe-quantize INPUT.gguf OUTPUT.gguf --quant PRESET
 ```
 
 Presets: `F16`, `Q4_0`, `Q4_1`, `Q5_0`, `Q5_1`, `Q8_0`, `Q6_K`,
-`Q5_K_M`, `Q4_K_M`. Names match `llama.cpp`'s `llama-quantize` exactly.
+`Q5_K_M`, `Q4_K_M`, `Q3_K_M`. Names match `llama.cpp`'s `llama-quantize` exactly.
 
 Example:
 
@@ -74,7 +74,7 @@ per-preset bucket policy for every canonical tensor name.
 
 | Bucket   | What's in it                                                          | Quant behavior                                 |
 |----------|-----------------------------------------------------------------------|------------------------------------------------|
-| `Linear` | `ggml_mul_mat` operands: encoder FF, attention projections, predictor LSTM gates, joint projections, head | Block-quantized (Q4_K / Q5_K / Q6_K / Q8_0)    |
+| `Linear` | `ggml_mul_mat` operands: encoder FF, attention projections, predictor LSTM gates, joint projections, head | Block-quantized (Q3_K / Q4_K / Q5_K / Q6_K / Q8_0)    |
 | `Embed`  | Decoder token embedding (`dec.embed.token.weight`, `dec.token_embd.weight`) | Bumped to Q6_K in `_M` presets where shape-compatible, else `linear_fallback` |
 | `ConvPw` | 1×1 pointwise conv kernels in conformer blocks stored `[1, in, out]` (a 2-D `[in, out]` pointwise is `Linear`) | F16 (a 1-element row cannot be block-quantized) |
 | `Conv`   | Non-pointwise conv kernels: 2D pre-encode, depthwise                  | F32 or F16 (no quantized im2col in ggml)       |
@@ -100,15 +100,19 @@ From `tools/transcribe-quantize/policy.cpp`:
 | `Q6_K`    | Q6_K        | Q8_0            | Q6_K        | —     | —                    | F32  | F16    | F32  |
 | `Q5_K_M`  | Q5_K        | Q8_0            | Q8_0        | Q6_K  | Q6_K                 | F32  | F16    | F32  |
 | `Q4_K_M`  | Q4_K        | Q8_0            | Q8_0        | Q6_K  | Q5_K                 | F32  | F16    | F32  |
+| `Q3_K_M`  | Q4_K        | Q8_0            | Q4_K        | Q6_K  | Q3_K enc / Q5_K dec  | F32  | F16    | F32  |
+
+**Encoder override.** `Q3_K_M` uses Q3_K for `enc.*` linear operands,
+including 2D pointwise projections. Decoder and bridge matrices use Q4_K.
+Attention outputs use Q4_K on both sides. Encoder FFN down stays at Q3_K and decoder FFN down uses Q5_K.
 
 **FFN down (cohere_v2)** applies only to files whose `general.architecture`
 is `cohere_v2` (see [Per-family policy overrides](#per-family-policy-overrides));
-`—` means linear_main. Every other family's FFN down projection rides
-`Linear main`.
+`—` means linear_main. Other families use the corresponding encoder or decoder base type.
 
 **`linear_fallback`** is the type used when a tensor's inner dim doesn't
 divide the target quant's block size. Every K preset (`Q6_K`, `Q5_K_M`,
-`Q4_K_M`) falls back to `Q8_0`. Legacy block quants (block size 32) set
+`Q4_K_M`, `Q3_K_M`) falls back to `Q8_0`. Legacy block quants (block size 32) set
 it to `F16` as a tripwire — it should never fire in practice, since every
 sensible `ne0` divides 32.
 
@@ -134,7 +138,7 @@ fallback rarely triggers. For our ASR models the fallback path is the
 dominant case on several families, so a uniform conservative floor beats
 a size-matched legacy scale.
 
-**attn output** gets bumped in `_M` presets (to Q8_0), in the
+**attn output** gets bumped in `_M` presets (Q4_K for `Q3_K_M`, Q8_0 otherwise), in the
 spirit of `llama.cpp`'s `_M` presets — which also keep a few
 precision-sensitive tensors above the base type. The specific tensor
 choice differs: `llama.cpp`'s `Q4_K_M` / `Q5_K_M` bump `attn_v`,
@@ -177,10 +181,10 @@ Cohere Transcribe 2 (`cohere_v2`) has two family-scoped rules:
   included) route into `Norm` by name prefix, before the generic `.conv.`
   rule. The CTC logits exceed the F16 range on the 2B (|x| ~77k) and a
   lower-precision boundary head moves word boundaries.
-- **FFN down projection one step up in the `_M` presets.** The SwiGLU
+- **FFN down projection precision bump in the `_M` presets.** The SwiGLU
   down projections, `enc.blocks.N.ff{1,2}.down_proj.weight` and
   `dec.blocks.N.ffn.down_proj.weight` (every layer), resolve to the
-  preset's `linear_ffn_down` column: `Q5_K` under `Q4_K_M`, `Q6_K` under
+  preset's FFN down column. `Q3_K_M` uses Q3_K in the encoder and Q5_K in the decoder. Both sides use `Q5_K` under `Q4_K_M` and `Q6_K` under
   `Q5_K_M` (uniform presets: unchanged). Same idea as `llama.cpp`'s
   `use_more_bits` for `ffn_down`, applied to every layer. Cohere's
   measurements name `down_proj` the most quantization-sensitive weight.
@@ -205,9 +209,9 @@ Every family's loader (`src/arch/<family>/weights.cpp`) declares which
 ggml types it will accept for each bucket. Post-unification, these are
 shared constants:
 
-- `transcribe::weights::kQuantLinearTypes` — F32, F16, BF16, Q4_0/1,
-  Q5_0/1, Q8_0, Q4_K, Q5_K, Q6_K.
-- `transcribe::weights::kQuantConvTypes` — F32, F16.
+- `TRANSCRIBE_QUANT_LINEAR_TYPES` — F32, F16, BF16, Q4_0/1,
+  Q5_0/1, Q8_0, Q3_K, Q4_K, Q5_K, Q6_K.
+- `TRANSCRIBE_QUANT_CONV_TYPES` — F32, F16.
 
 Every family must accept the full allowlist. A family that can't (e.g.
 because a specific op is missing on a backend) is a bug, not a policy
@@ -216,7 +220,7 @@ difference.
 ## Presets roadmap
 
 Today's preset table covers F16, the legacy block quants (Q4_0, Q4_1,
-Q5_0, Q5_1), Q8_0, Q6_K, Q5_K_M, and Q4_K_M. Planned additions:
+Q5_0, Q5_1), Q8_0, Q6_K, Q5_K_M, Q4_K_M, and Q3_K_M. Planned additions:
 
 - Q3_K_S, IQ2_XXS, IQ4_XS — require imatrix support (not yet wired).
 

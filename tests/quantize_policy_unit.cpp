@@ -63,6 +63,23 @@ int main() {
         }
     }
 
+    const auto * q3 = transcribe::quantize::find_preset("Q3_K_M");
+    expect(q3 != nullptr, "Q3_K_M", "preset", "missing");
+    if (q3) {
+        auto check = [&](const char * name, int width, ggml_type expected) {
+            expect(resolve_target_type(*q3, name, width, "cohere_v2") == expected, q3->name, name,
+                   ggml_type_name(expected));
+        };
+        check("enc.blocks.0.ff1.down_proj.weight", 3840, GGML_TYPE_Q3_K);
+        check("enc.blocks.0.ff2.down_proj.weight", 3840, GGML_TYPE_Q3_K);
+        check("enc.blocks.0.attn.linear_out.weight", 1280, GGML_TYPE_Q4_K);
+        check("dec.blocks.0.ffn.up_proj.weight", 1024, GGML_TYPE_Q4_K);
+        check("dec.blocks.0.ffn.down_proj.weight", 3072, GGML_TYPE_Q5_K);
+        check("dec.embed.token.weight", 1024, GGML_TYPE_Q6_K);
+        check("enc.blocks.0.ff1.down_proj.weight", 384, GGML_TYPE_Q8_0);
+        check("enc.blocks.0.ff1.down_proj.weight", 80, GGML_TYPE_F16);
+    }
+
     if (g_failures != 0) {
         std::fprintf(stderr, "quantize_policy_unit: %d failure(s)\n", g_failures);
         return EXIT_FAILURE;
