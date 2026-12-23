@@ -11,10 +11,11 @@
 
 #include <algorithm>
 #include <charconv>
+#include <condition_variable>
 #include <cstring>
 #include <fstream>
-#include <future>
 #include <mutex>
+#include <thread>
 
 namespace transcribe::cohere_v2 {
 
@@ -184,27 +185,58 @@ struct PageRun {
     const std::vector<ggml_tensor *> & inputs;
     size_t                             next    = 0;
     int64_t                            wait_us = 0;
-    std::future<bool>                  pending;
-    transcribe_status                  status = TRANSCRIBE_OK;
+    transcribe_status                  status  = TRANSCRIBE_OK;
 
-    void prefetch() {
-        pending = std::async(std::launch::async, [this, i = next] { return pages.fetch(i); });
+    // One producer per pass. The callback releases the preceding slot
+    // only after the backend has synchronized all its readers.
+    std::mutex              guard;
+    std::condition_variable changed;
+    bool                    stop     = false;
+    bool                    ready    = false;
+    transcribe_status       transfer = TRANSCRIBE_OK;
+    std::thread             reader;
+
+    void read_pages() {
+        for (size_t i = 0; i < inputs.size(); ++i) {
+            transcribe_status result = TRANSCRIBE_OK;
+            try {
+                if (!pages.fetch(i)) {
+                    result = TRANSCRIBE_ERR_GGUF;
+                }
+            } catch (...) {
+                result = TRANSCRIBE_ERR_BACKEND;
+            }
+            std::unique_lock<std::mutex> hold(guard);
+            transfer = result;
+            ready    = true;
+            changed.notify_one();
+            if (result != TRANSCRIBE_OK) {
+                return;
+            }
+            changed.wait(hold, [this] { return stop || !ready; });
+            if (stop) {
+                return;
+            }
+        }
     }
 
     PageRun(EncoderPages & p, ggml_backend_sched_t s, const std::vector<ggml_tensor *> & x) :
         pages(p),
         lock(p.mutex),
         sched(s),
-        inputs(x) {
-        prefetch();
+        inputs(x),
+        reader([this] { read_pages(); }) {
         ggml_backend_sched_set_eval_callback(s, callback, this);
     }
 
     ~PageRun() {
         ggml_backend_sched_set_eval_callback(sched, nullptr, nullptr);
-        if (pending.valid()) {
-            pending.wait();
+        {
+            std::lock_guard<std::mutex> hold(guard);
+            stop = true;
         }
+        changed.notify_one();
+        reader.join();
     }
 
     // The scheduler synchronizes at x, the input of each paged block.
@@ -214,22 +246,20 @@ struct PageRun {
         if (ask) {
             return run.next < run.inputs.size() && t == run.inputs[run.next];
         }
-        try {
-            const auto start = ggml_time_us();
-            if (!run.pending.get()) {
-                run.status = TRANSCRIBE_ERR_GGUF;
-                return false;
-            }
-            run.wait_us += ggml_time_us() - start;
-            if (++run.next < run.inputs.size()) {
-                run.prefetch();
-            }
-            return true;
-        } catch (...) {
-            log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "cohere_v2: encoder page transfer failed");
-            run.status = TRANSCRIBE_ERR_BACKEND;
+        const auto                   start = ggml_time_us();
+        std::unique_lock<std::mutex> hold(run.guard);
+        run.changed.wait(hold, [&run] { return run.ready; });
+        run.wait_us += ggml_time_us() - start;
+        run.status = run.transfer;
+        if (run.status != TRANSCRIBE_OK) {
+            log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "cohere_v2: encoder page transfer failed at block %zu",
+                    run.pages.resident + run.next);
             return false;
         }
+        ++run.next;
+        run.ready = false;
+        run.changed.notify_one();
+        return true;
     }
 };
 
