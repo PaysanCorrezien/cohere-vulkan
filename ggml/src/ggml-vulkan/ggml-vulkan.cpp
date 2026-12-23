@@ -16693,6 +16693,27 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
         return false;
     };
 
+    // The lookahead windows overlap. A dependency between two original nodes
+    // stays fixed until we install the new order at the end of this pass.
+    constexpr int NUM_TO_CHECK = 20;
+    static_assert(NUM_TO_CHECK <= 32);
+    struct dependency_mask {
+        uint32_t checked = 0;
+        uint32_t sources = 0;
+    };
+    std::vector<dependency_mask> dependencies(graph->n_nodes);
+    auto depends_on = [&](int dst, int src) {
+        auto & mask = dependencies[dst];
+        const uint32_t bit = 1u << (dst - src);
+        if (!(mask.checked & bit)) {
+            mask.checked |= bit;
+            if (is_src_of(graph->nodes[dst], graph->nodes[src])) {
+                mask.sources |= bit;
+            }
+        }
+        return (mask.sources & bit) != 0;
+    };
+
     std::vector<ggml_tensor *> new_order;
     std::vector<bool> used(graph->n_nodes, false);
     std::set<ggml_tensor *> used_node_set;
@@ -16714,13 +16735,12 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
         // Check for fusion patterns and avoid reordering them
         auto const &match_pattern = [&](const std::initializer_list<ggml_op> &pattern, int start) -> bool {
             if (start + (int)pattern.size() <= graph->n_nodes) {
-                bool is_pattern = true;
                 for (size_t j = 0; j < pattern.size(); ++j) {
                     if (graph->nodes[start + j]->op != pattern.begin()[j] || used[start + j]) {
-                        is_pattern = false;
+                        return false;
                     }
                 }
-                return is_pattern;
+                return true;
             }
             return false;
         };
@@ -16823,7 +16843,6 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
         // that we support (e.g. RMS_NORM + MUL).
         // This first pass only grabs "real" (non-view nodes). Second pass grabs view nodes.
         // The goal is to not interleave real and view nodes in a way that breaks fusion.
-        const int NUM_TO_CHECK = 20;
         for (int j = first_unused+1; j < std::min(first_unused + NUM_TO_CHECK, graph->n_nodes); ++j) {
             if (used[j]) {
                 continue;
@@ -16859,7 +16878,7 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
             bool ok = true;
             for (int c = first_unused; c < j; ++c) {
                 if (!used[c] &&
-                    is_src_of(graph->nodes[j], graph->nodes[c]) &&
+                    depends_on(j, c) &&
                     !(c == current_set.back() && graph->nodes[c]->op == GGML_OP_RMS_NORM && graph->nodes[j]->op == GGML_OP_MUL && empty_or_scheduled_between(c+1, j)) &&
                     !(c == current_set.back() && graph->nodes[c]->op == GGML_OP_UNARY && graph->nodes[j]->op == GGML_OP_MUL && empty_or_scheduled_between(c+1, j)) &&
                     !(j == c+1 && c == current_set.back() && graph->nodes[c]->op == GGML_OP_MUL_MAT && graph->nodes[j]->op == GGML_OP_ADD) &&
@@ -17012,7 +17031,7 @@ void ggml_vk_graph_optimize(ggml_backend_t backend, struct ggml_cgraph * graph, 
                     bool c_in_current_set = std::find(current_set.begin(), current_set.end(), c) != current_set.end();
                     // skip views whose srcs haven't been processed.
                     if (!used[c] &&
-                        is_src_of(graph->nodes[j], graph->nodes[c]) &&
+                        depends_on(j, c) &&
                         !c_in_current_set) {
                         ok = false;
                         break;
