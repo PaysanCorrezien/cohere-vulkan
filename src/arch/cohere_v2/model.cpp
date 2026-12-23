@@ -550,9 +550,9 @@ transcribe_status load_weights(Loader & loader, const transcribe_model_load_para
             log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: paging requires Vulkan or CPU and no adapter", kTag);
             return TRANSCRIBE_ERR_INVALID_ARG;
         }
-        m->pages           = std::make_unique<EncoderPages>();
-        m->pages->resident = resident;
-        m->pages->promote  = promotes_weights(*m);
+        m->pages              = std::make_unique<EncoderPages>();
+        m->pages->resident    = resident;
+        m->pages->promote     = promotes_weights(*m);
         // Nano did not recover enough transfer time to justify holding extra states.
         m->pages->group_limit = m->hparams.enc_n_layers == 24 ? 1 : 4;
         if (const char * value = std::getenv("TRANSCRIBE_COHERE_V2_PAGE_GROUP"); value && *value) {
