@@ -553,6 +553,15 @@ transcribe_status load_weights(Loader & loader, const transcribe_model_load_para
         m->pages           = std::make_unique<EncoderPages>();
         m->pages->resident = resident;
         m->pages->promote  = promotes_weights(*m);
+        if (const char * value = std::getenv("TRANSCRIBE_COHERE_V2_PAGE_GROUP"); value && *value) {
+            const auto end    = value + std::strlen(value);
+            auto &     limit  = m->pages->group_limit;
+            const auto result = std::from_chars(value, end, limit);
+            if (result.ec != std::errc{} || result.ptr != end || limit < 1 || limit > 16) {
+                log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: expected a paging group size from 1 to 16", kTag);
+                return TRANSCRIBE_ERR_INVALID_ARG;
+            }
+        }
     }
     if (const auto st = m->pages ? m->pages->load(*m, loader.path(), gguf_data.get()) :
                                    load_common::load_weights(loader.path(), gguf_data.get(), m->ctx_meta, m->plan,
@@ -771,7 +780,8 @@ transcribe_status new_compute_ctx(CohereV2Session * s, size_t n_tensors, size_t 
 transcribe_status ensure_sched(CohereV2Session * s, CohereV2Model * m) {
     if (s->sched == nullptr) {
         s->sched = ggml_backend_sched_new(m->plan.scheduler_list.data(), nullptr,
-                                          static_cast<int>(m->plan.scheduler_list.size()), 32768, false, true);
+                                          static_cast<int>(m->plan.scheduler_list.size()),
+                                          m->pages ? m->pages->graph_capacity() : 32768, false, true);
         if (s->sched == nullptr) {
             log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: ggml_backend_sched_new failed", kTag);
             return TRANSCRIBE_ERR_BACKEND;
@@ -1579,10 +1589,11 @@ transcribe_status encode_group(CohereV2Session *         s,
                                const ChunkSpan *         spans,
                                std::vector<GroupPiece> & group,
                                EncodeOptions             opt) {
-    if (auto st = new_compute_ctx(s, group.size() * 9000, 32768); st != TRANSCRIBE_OK) {
+    const size_t capacity = m->pages->graph_capacity();
+    if (auto st = new_compute_ctx(s, group.size() * 9000, capacity); st != TRANSCRIBE_OK) {
         return st;
     }
-    auto * graph = ggml_new_graph_custom(s->compute_ctx, 32768, false);
+    auto * graph = ggml_new_graph_custom(s->compute_ctx, capacity, false);
     for (size_t i = 0; i < group.size(); i++) {
         auto & piece = group[i];
         opt.group    = &piece;
@@ -1677,8 +1688,8 @@ transcribe_status transcribe_one(CohereV2Session * s,
     size_t                                              first       = 0;
     // A group shares one pass over the paged weights. Keep short trailing
     // slivers on the original path so partial-result handling stays local.
-    constexpr size_t                                    group_limit = 4;
-    const bool grouped = m->pages && spans.size() > 1 && dump == DumpLevel::None &&
+    const size_t                                        group_limit = m->pages ? m->pages->group_limit : 1;
+    const bool grouped = group_limit > 1 && spans.size() > 1 && dump == DumpLevel::None &&
                          spans.back().end - spans.back().start >= size_t(2 * hp.fe_hop_length);
     for (size_t ci = 0; ci < spans.size(); ++ci) {
         if (s->poll_abort()) {

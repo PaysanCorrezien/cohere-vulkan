@@ -23,8 +23,9 @@ struct EncoderPages {
     // The two slots are shared by all sessions of this model.
     std::mutex            mutex;
     std::ifstream         file;
-    int                   resident = 0;
-    bool                  promote  = false;
+    int                   resident    = 0;
+    size_t                group_limit = 4;
+    bool                  promote     = false;
     std::vector<size_t>   page_sizes;
     std::vector<size_t>   offsets;
     std::vector<uint8_t>  staging;
@@ -33,6 +34,10 @@ struct EncoderPages {
     ggml_tensor *         slots[2]{};
     ggml_backend_buffer_t slot_buffers[2]{};
     void *                mapped[2]{};
+
+    // Reserve room for each piece's block nodes and their leaves. Groups
+    // of up to four fit the normal single-piece scheduler budget.
+    size_t graph_capacity() const { return std::max<size_t>(32768, group_limit * 8192); }
 
     ~EncoderPages() {
         for (auto & slot : slot_buffers) {
