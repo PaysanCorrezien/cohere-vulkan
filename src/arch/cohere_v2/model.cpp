@@ -714,6 +714,8 @@ transcribe_status run_validate(const transcribe_session *, const transcribe_run_
                                 sizeof(transcribe_cohere_v2_run_ext));
 }
 
+bool decoder_flash(const CohereV2Model * m, ggml_type kv_type);
+
 transcribe_status make_run_config(CohereV2Session *             s,
                                   CohereV2Model *               m,
                                   const transcribe_run_params * params,
@@ -802,7 +804,11 @@ transcribe_status make_run_config(CohereV2Session *             s,
                 rc.prompt.size());
         return TRANSCRIBE_ERR_INVALID_ARG;
     }
-    rc.kv_type = (s->kv_type == TRANSCRIBE_KV_TYPE_F16) ? GGML_TYPE_F16 : GGML_TYPE_F32;
+    // Auto halves the decoder caches when the weights are quantized anyway and
+    // decoder flash attention reads F16 directly.
+    const bool f16 = s->kv_type == TRANSCRIBE_KV_TYPE_F16 ||
+                     (s->kv_type == TRANSCRIBE_KV_TYPE_AUTO && m->quantized_weights && decoder_flash(m, GGML_TYPE_F16));
+    rc.kv_type     = f16 ? GGML_TYPE_F16 : GGML_TYPE_F32;
     return TRANSCRIBE_OK;
 }
 
