@@ -29,6 +29,7 @@
 #include <cstdio>
 #include <cstring>
 #include <queue>
+#include <string_view>
 
 namespace transcribe::cohere_v2 {
 
@@ -644,7 +645,8 @@ transcribe_status TextProcessor::load(const gguf_context * gguf) {
         static_cast<size_t>(unk_id_) >= n) {
         return gguf_error("tokenizer.ggml.unknown_token_id missing or out of range");
     }
-    if (!read_u8_array(gguf, "tokenizer.ggml.precompiled_charsmap", charsmap_)) {
+    std::vector<uint8_t> charsmap;
+    if (!read_u8_array(gguf, "tokenizer.ggml.precompiled_charsmap", charsmap)) {
         return gguf_error("tokenizer.ggml.precompiled_charsmap missing or not a byte array");
     }
     std::vector<std::string> merges;
@@ -653,13 +655,13 @@ transcribe_status TextProcessor::load(const gguf_context * gguf) {
     }
 
     // Vocabulary.
-    piece_to_id_.clear();
-    piece_to_id_.reserve(n);
+    std::unordered_map<std::string_view, int32_t> piece_to_id;
+    piece_to_id.reserve(n);
     char_to_id_.clear();
     added_nodes_.assign(1, AddedNode{});
     for (size_t i = 0; i < n; ++i) {
         const std::string & t = tokens_[i];
-        if (!piece_to_id_.emplace(t, static_cast<int32_t>(i)).second) {
+        if (!piece_to_id.emplace(t, static_cast<int32_t>(i)).second) {
             return gguf_error("duplicate token in tokenizer.ggml.tokens");
         }
         size_t k = 0;
@@ -697,8 +699,8 @@ transcribe_status TextProcessor::load(const gguf_context * gguf) {
     for (int b = 0; b < 256; ++b) {
         char name[8];
         std::snprintf(name, sizeof(name), "<0x%02X>", b);
-        const auto it = piece_to_id_.find(name);
-        byte_id_[b]   = it == piece_to_id_.end() ? -1 : it->second;
+        const auto it = piece_to_id.find(name);
+        byte_id_[b]   = it == piece_to_id.end() ? -1 : it->second;
     }
 
     for (uint32_t c = 0; c < 128; ++c) {
@@ -721,10 +723,10 @@ transcribe_status TextProcessor::load(const gguf_context * gguf) {
         if (sp == std::string::npos) {
             return gguf_error("tokenizer.ggml.merges entry without a space");
         }
-        const auto a = piece_to_id_.find(m.substr(0, sp));
-        const auto b = piece_to_id_.find(m.substr(sp + 1));
-        const auto c = piece_to_id_.find(m.substr(0, sp) + m.substr(sp + 1));
-        if (a == piece_to_id_.end() || b == piece_to_id_.end() || c == piece_to_id_.end()) {
+        const auto a = piece_to_id.find(m.substr(0, sp));
+        const auto b = piece_to_id.find(m.substr(sp + 1));
+        const auto c = piece_to_id.find(m.substr(0, sp) + m.substr(sp + 1));
+        if (a == piece_to_id.end() || b == piece_to_id.end() || c == piece_to_id.end()) {
             return gguf_error("tokenizer.ggml.merges entry outside the vocabulary");
         }
         const uint64_t key  = (static_cast<uint64_t>(a->second) << 32) | static_cast<uint32_t>(b->second);
@@ -737,24 +739,24 @@ transcribe_status TextProcessor::load(const gguf_context * gguf) {
 
     // Precompiled charsmap: u32 LE trie byte size, darts-clone units, then
     // the NUL-separated normalized strings.
-    if (charsmap_.size() < 4) {
+    if (charsmap.size() < 4) {
         return gguf_error("precompiled charsmap too short");
     }
-    const uint32_t trie_bytes = static_cast<uint32_t>(charsmap_[0]) | (static_cast<uint32_t>(charsmap_[1]) << 8) |
-                                (static_cast<uint32_t>(charsmap_[2]) << 16) |
-                                (static_cast<uint32_t>(charsmap_[3]) << 24);
+    const uint32_t trie_bytes = static_cast<uint32_t>(charsmap[0]) | (static_cast<uint32_t>(charsmap[1]) << 8) |
+                                (static_cast<uint32_t>(charsmap[2]) << 16) | (static_cast<uint32_t>(charsmap[3]) << 24);
     const size_t   n_units    = trie_bytes / 4;
-    if (4 + n_units * 4 > charsmap_.size() || n_units == 0) {
+    if (4 + n_units * 4 > charsmap.size() || n_units == 0) {
         return gguf_error("precompiled charsmap: trie size out of range");
     }
     trie_units_.resize(n_units);
     for (size_t u = 0; u < n_units; ++u) {
-        const uint8_t * p = charsmap_.data() + 4 + 4 * u;
+        const uint8_t * p = charsmap.data() + 4 + 4 * u;
         trie_units_[u]    = static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8) |
                             (static_cast<uint32_t>(p[2]) << 16) | (static_cast<uint32_t>(p[3]) << 24);
     }
-    pool_offset_ = 4 + n_units * 4;
-    if (!utf8_valid(charsmap_.data() + pool_offset_, charsmap_.size() - pool_offset_)) {
+    const size_t pool_offset = 4 + n_units * 4;
+    normalized_strings_.assign(charsmap.begin() + pool_offset, charsmap.end());
+    if (!utf8_valid(normalized_strings_.data(), normalized_strings_.size())) {
         return gguf_error("precompiled charsmap: normalized strings are not UTF-8");
     }
     // Bytes the trie has a key starting with (a first step that fails means
@@ -824,8 +826,8 @@ bool TextProcessor::charsmap_transform(const char * s, size_t n, const char *& o
                 return false;
             }
             const size_t value  = trie_units_[node] & ((1u << 31) - 1);
-            const char * pool   = reinterpret_cast<const char *>(charsmap_.data()) + pool_offset_;
-            const size_t pool_n = charsmap_.size() - pool_offset_;
+            const char * pool   = reinterpret_cast<const char *>(normalized_strings_.data());
+            const size_t pool_n = normalized_strings_.size();
             if (value > pool_n) {
                 return false;
             }
@@ -833,7 +835,7 @@ bool TextProcessor::charsmap_transform(const char * s, size_t n, const char *& o
             while (end < pool_n && pool[end] != 0) {
                 ++end;
             }
-            out     = pool + value;
+            out     = value == pool_n ? "" : pool + value;
             out_len = end - value;
             return true;
         }
