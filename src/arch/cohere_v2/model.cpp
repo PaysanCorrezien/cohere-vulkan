@@ -58,6 +58,12 @@ static_assert(std::is_base_of_v<transcribe_session, CohereV2Session>);
 CohereV2Model::CohereV2Model() = default;
 
 CohereV2Model::~CohereV2Model() {
+    if (draft_buffer) {
+        safe_buffer_free(draft_buffer);
+    }
+    if (draft_ctx) {
+        ggml_free(draft_ctx);
+    }
     pages.reset();
     if (f32_ctx != nullptr) {
         ggml_free(f32_ctx);
@@ -614,7 +620,60 @@ transcribe_status init_context(transcribe_model *                model,
 // Per-run configuration
 // ---------------------------------------------------------------------------
 
+bool load_draft(CohereV2Model & model, const char * path) {
+    if (model.draft_ctx) {
+        return model.draft_path == path;
+    }
+    ggml_context *                                      meta = nullptr;
+    std::unique_ptr<gguf_context, decltype(&gguf_free)> file(gguf_init_from_file(path, { true, &meta }), gguf_free);
+    std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx(meta, ggml_free);
+    if (!file || !meta || gguf_get_n_tensors(file.get()) != 35) {
+        return false;
+    }
+    auto valid = [&](const std::string & name, int width, int rows = 1, bool quant = false) {
+        auto * t = ggml_get_tensor(meta, name.c_str());
+        return t && t->ne[0] == width && ggml_nrows(t) == rows &&
+               (quant ? t->type == GGML_TYPE_Q8_0 && t->ne[1] == rows : t->type == GGML_TYPE_F32);
+    };
+    auto linear = [&](const std::string & key, int in, int out) {
+        return valid(key + ".weight", in, out, true) && valid(key + ".bias", out);
+    };
+    if (!linear("in_proj", 1280, 768) || !linear("up", 768, 1536) || !linear("classifier", 768, 16385) ||
+        !valid("out_norm.weight", 768)) {
+        return false;
+    }
+    for (const std::string p : { "pre_blocks.0.", "pre_blocks.1.", "blocks.0.", "blocks.1." }) {
+        if (!valid(p + "norm1.weight", 768) || !valid(p + "dwconv.weight", 7, 768) || !valid(p + "dwconv.bias", 768) ||
+            !linear(p + "pw1", 768, 1536) || !linear(p + "pw2", 768, 768)) {
+            return false;
+        }
+    }
+    auto * buffer = ggml_backend_alloc_ctx_tensors(meta, model.plan.primary);
+    if (!buffer) {
+        return false;
+    }
+    std::unique_ptr<ggml_backend_buffer, decltype(&safe_buffer_free)> owner(buffer, safe_buffer_free);
+    std::ifstream                                                     input(path, std::ios::binary);
+    std::vector<char>                                                 chunk(1024 * 1024);
+    for (int i = 0; i < 35; ++i) {
+        auto * tensor = ggml_get_tensor(meta, gguf_get_tensor_name(file.get(), i));
+        input.seekg(gguf_get_data_offset(file.get()) + gguf_get_tensor_offset(file.get(), i));
+        for (size_t offset = 0; offset < ggml_nbytes(tensor); offset += chunk.size()) {
+            const size_t size = std::min(chunk.size(), ggml_nbytes(tensor) - offset);
+            if (!input.read(chunk.data(), size)) {
+                return false;
+            }
+            ggml_backend_tensor_set(tensor, chunk.data(), offset, size);
+        }
+    }
+    model.draft_path   = path;
+    model.draft_buffer = owner.release();
+    model.draft_ctx    = ctx.release();
+    return true;
+}
+
 struct RunConfig {
+    bool                      draft       = false;
     bool                      token_probs = true;
     std::vector<int32_t>      prompt;
     std::string               language;  // a code, or "auto"
@@ -718,7 +777,19 @@ transcribe_status make_run_config(CohereV2Session *             s,
     if (req == TRANSCRIBE_TIMESTAMPS_TOKEN) {
         rc.ts_kind = TRANSCRIBE_TIMESTAMPS_WORD;
     }
-    rc.dump = resolve_dump_level();
+    rc.dump           = resolve_dump_level();
+    const char * path = std::getenv("TRANSCRIBE_COHERE_V2_DRAFT");
+    rc.draft          = path && *path && hp.enc_d_model == 1280 && hp.enc_n_layers == 48 && style == "verbatim" &&
+                        rc.language == "en" && !rc.want_words() && rc.dump == DumpLevel::None &&
+                        m->plan.primary_kind == transcribe::BackendKind::Vulkan;
+
+    if (path && *path && (!rc.draft || !load_draft(*m, path))) {
+        log_msg(TRANSCRIBE_LOG_LEVEL_WARN,
+                "%s: draft unavailable, using normal decoding. Requires a valid 2B English verbatim head and Vulkan, "
+                "without word timestamps or dumps",
+                kTag);
+        rc.draft = false;
+    }
 
     // Sequence cap: generation_config.max_length (prompt included); the
     // session n_ctx knob may only lower it.
@@ -830,20 +901,33 @@ void dump_list(const std::vector<std::pair<std::string, ggml_tensor *>> & dumps)
 // ---------------------------------------------------------------------------
 
 struct Encoded {
-    int                n_mel_valid = 0;  // L
-    int                T_full      = 0;
-    int                T_valid     = 0;
-    std::vector<float> enc_dec;  // [T_valid, D] row-major
-    std::vector<float> ctc;      // [T_full, n_classes] (heads)
-    std::vector<float> wbh;      // [L, 2] (heads)
-    int64_t            mel_us = 0;
-    int64_t            enc_us = 0;
+    std::vector<int32_t> draft;
+    int                  n_mel_valid = 0;  // L
+    int                  T_full      = 0;
+    int                  T_valid     = 0;
+    std::vector<float>   enc_dec;  // [T_valid, D] row-major
+    std::vector<float>   ctc;      // [T_full, n_classes] (heads)
+    std::vector<float>   wbh;      // [L, 2] (heads)
+    int64_t              mel_us = 0;
+    int64_t              enc_us = 0;
 };
 
 void read_outputs(const EncoderGraph & eg, const HParams & hp, bool heads, Encoded & out) {
     const int D = hp.dec_d_model;
     out.enc_dec.resize(static_cast<size_t>(D) * out.T_valid);
     ggml_backend_tensor_get(eg.enc_dec_out, out.enc_dec.data(), 0, out.enc_dec.size() * sizeof(float));
+    out.draft.clear();
+    int previous = -1;
+    for (auto * tile : eg.draft_ids) {
+        std::vector<int32_t> ids(ggml_nelements(tile));
+        ggml_backend_tensor_get(tile, ids.data(), 0, ids.size() * sizeof(int32_t));
+        for (int id : ids) {
+            if (id != previous && id != 16384 && id != hp.eos_id) {
+                out.draft.push_back(id);
+            }
+            previous = id;
+        }
+    }
     if (heads) {
         out.ctc.resize(static_cast<size_t>(hp.ctc_n_classes) * out.T_full);
         ggml_backend_tensor_get(eg.ctc_logits, out.ctc.data(), 0, out.ctc.size() * sizeof(float));
@@ -863,6 +947,7 @@ struct GroupPiece {
 };
 
 struct EncodeOptions {
+    bool         draft         = false;
     GroupPiece * group         = nullptr;
     bool         heads         = false;
     DumpLevel    dump          = DumpLevel::None;
@@ -968,6 +1053,9 @@ transcribe_status encode_piece(CohereV2Session *     s,
         if (const auto st = ensure_timestamp_heads(*m); st != TRANSCRIBE_OK) {
             return st;
         }
+    }
+    if (opt.draft) {
+        cfg.draft = m->draft_ctx;
     }
     cfg.heads      = opt.heads;
     cfg.dump_level = opt.dump;
@@ -1245,59 +1333,231 @@ transcribe_status decode_streams(CohereV2Session *                    s,
         return sgemm_split && n_tok < kSgemmMinRows && n_streams > 1;
     };
 
-    // ---- prefill (step 0) ----
-    std::vector<int32_t> next(B, 0);
-    std::vector<float>   logprobs(req.token_probs ? B : 0);
-    {
-        DecodeOptions opt;
-        opt.n_tok         = P;
-        opt.token_probs   = req.token_probs;
-        opt.force_vec_dot = force_for(P, B);
-        opt.dumps_decoder = single && !req.long_form && req.dump >= DumpLevel::Decoder;
-        opt.dumps_full    = single && !req.long_form && req.dump >= DumpLevel::Full;
-        if (const auto st = new_compute_ctx(s, 65536, 16384); st != TRANSCRIBE_OK) {
-            return st;
+    const auto &     draft  = encs.front()->draft;
+    constexpr int    window = 24;
+    constexpr float  guard  = 0.05f;
+    const bool       verify = single && !draft.empty() && P + window < req.cap;
+    std::vector<int> active;
+    if (verify) {
+        auto &    stream = streams.front();
+        auto &    output = outs.front();
+        int       cursor = 0, misses = 0, passes = 0;
+        const int length      = static_cast<int>(draft.size());
+        auto      punctuation = [&](int id) {
+            const auto & word = m->text.token(id);
+            return !word.empty() && word.find_first_not_of(" .,!?;:-\"'()[]") == std::string::npos;
+        };
+        auto advance = [&](int accepted, int proposed, int last) {
+            cursor += accepted;
+            misses           = accepted == proposed || accepted ? 0 : misses + 1;
+            const auto & ids = output.generated;
+            if (accepted < proposed && ids.size() >= 2) {
+                int best = -1;
+                for (int j = std::max(0, cursor - (misses >= 2 ? 16 : 6));
+                     j < std::min(length - 1, cursor + (misses >= 2 ? 32 : 16)); ++j) {
+                    if (draft[j] == ids[ids.size() - 2] && draft[j + 1] == last &&
+                        (best < 0 || std::abs(j + 2 - cursor) < std::abs(best - cursor))) {
+                        best = j + 2;
+                    }
+                }
+                if (best >= 0) {
+                    cursor = best;
+                    misses = 0;
+                    return;
+                }
+            }
+            if (cursor >= length) {
+                return;
+            }
+            for (int j = cursor + (accepted < proposed); j < std::min(length, cursor + (misses >= 2 ? 13 : 7)); ++j) {
+                if (draft[j] == last) {
+                    cursor = j + 1;
+                    return;
+                }
+            }
+            if (misses) {
+                for (int j = cursor - 1; j >= std::max(0, cursor - 4); --j) {
+                    if (draft[j] == last) {
+                        cursor = j + 1;
+                        return;
+                    }
+                }
+            }
+            if (!punctuation(last) || (accepted < proposed && punctuation(draft[cursor]))) {
+                ++cursor;
+            }
+        };
+        DecodeGraph        graph;
+        const float        safe_logprob = -std::log1p(std::exp(-guard)) + 1e-5f;
+        std::vector<float> logits;
+        while (cursor < length && misses < 2 && !output.eos && !output.truncated) {
+            if (s->poll_abort()) {
+                return TRANSCRIBE_ERR_ABORTED;
+            }
+            const bool first  = passes == 0;
+            const int  prefix = first ? P : 1;
+            const int  rows   = prefix + window;
+            if (stream.n_past + rows >= req.cap) {
+                break;
+            }
+            const int            k     = std::min(window, length - cursor);
+            std::vector<int32_t> input = first ? prompt : std::vector<int32_t>{ output.generated.back() };
+            input.insert(input.end(), draft.begin() + cursor, draft.begin() + cursor + k);
+            input.resize(rows, eos);
+            if (passes < 2 || !graph.graph) {
+                if (auto st = new_compute_ctx(s, 65536, 16384); st != TRANSCRIBE_OK) {
+                    return st;
+                }
+                DecodeOptions opt;
+                opt.n_tok       = rows;
+                opt.verify      = true;
+                opt.token_probs = req.token_probs;
+                opt.static_kv   = first ? 0 : req.cap;
+                graph           = build_decode_graph(s->compute_ctx, m->weights, hp, streams, opt);
+                ggml_backend_sched_reset(s->sched);
+                if (!TRANSCRIBE_ALLOC_SCHED_GRAPH(s->sched, graph.graph, kTag)) {
+                    return TRANSCRIBE_ERR_OOM;
+                }
+            }
+            if (first) {
+                fill_decode_inputs(graph, hp, streams, rows, input);
+            } else {
+                fill_static_step_inputs(graph, hp, streams, input);
+            }
+            if (ggml_backend_sched_graph_compute(s->sched, graph.graph) != GGML_STATUS_SUCCESS) {
+                return TRANSCRIBE_ERR_BACKEND;
+            }
+            std::vector<int32_t> ids(rows);
+            std::vector<float>   probs(rows);
+            ggml_backend_tensor_get(graph.argmax, ids.data(), 0, rows * sizeof(int32_t));
+            if (req.token_probs) {
+                ggml_backend_tensor_get(graph.step_logprobs[0], probs.data(), 0, rows * sizeof(float));
+            }
+            const int vocab = graph.logits->ne[0];
+            ++passes;
+            stream.n_past += prefix - 1;
+            for (int a = 0; a <= k; ++a) {
+                const int row      = prefix - 1 + a;
+                int       id       = ids[row];
+                bool      replayed = false;
+                // If the runner-up were within the guard, p(max) could be at most sigmoid(guard).
+                if (!req.token_probs || probs[row] <= safe_logprob) {
+                    logits.resize(vocab);
+                    ggml_backend_tensor_get(graph.logits, logits.data(), size_t(row) * vocab * sizeof(float),
+                                            logits.size() * sizeof(float));
+                    float runner = -INFINITY;
+                    for (int j = 0; j < vocab; ++j) {
+                        if (j != id) {
+                            runner = std::max(runner, logits[j]);
+                        }
+                    }
+                    const float gap = logits[id] - runner;
+                    if (gap <= guard) {
+                        replayed = true;
+                        graph    = {};
+                        if (auto st = new_compute_ctx(s, 65536, 16384); st != TRANSCRIBE_OK) {
+                            return st;
+                        }
+                        DecodeOptions one;
+                        one.n_tok       = 1;
+                        one.token_probs = req.token_probs;
+                        one.static_kv   = req.cap;
+                        int span        = 64;
+                        while (span <= stream.n_past) {
+                            span *= 2;
+                        }
+                        one.static_window = std::min(span, req.cap);
+                        auto retry        = build_decode_graph(s->compute_ctx, m->weights, hp, streams, one);
+                        const std::vector<int32_t> pending{ input[row] };
+                        if (auto st = alloc_and_compute(
+                                s, retry.graph, [&]() { fill_static_step_inputs(retry, hp, streams, pending); },
+                                "draft retry");
+                            st != TRANSCRIBE_OK) {
+                            return st;
+                        }
+                        ggml_backend_tensor_get(retry.argmax, &id, 0, sizeof(id));
+                        if (req.token_probs) {
+                            ggml_backend_tensor_get(retry.step_logprobs.front(), &probs[row], 0, sizeof(float));
+                        }
+                    }
+                }
+                ++stream.n_past;
+                if (id == eos) {
+                    output.eos = true;
+                    break;
+                }
+                output.generated.push_back(id);
+                if (req.token_probs) {
+                    output.logprobs.push_back(probs[row]);
+                }
+                if (replayed || a == k || id != draft[cursor + a]) {
+                    const bool matched = a < k && id == draft[cursor + a];
+                    advance(a, matched ? a : k, id);
+                    break;
+                }
+            }
         }
-        DecodeGraph          dg = build_decode_graph(s->compute_ctx, m->weights, hp, streams, opt);
-        std::vector<int32_t> toks;
-        toks.reserve(static_cast<size_t>(P) * B);
-        for (int b = 0; b < B; ++b) {
-            toks.insert(toks.end(), prompt.begin(), prompt.end());
+        if (!output.eos && !output.generated.empty()) {
+            active.push_back(0);
         }
-        if (const auto st = alloc_and_compute(
-                s, dg.graph, [&]() { fill_decode_inputs(dg, hp, streams, P, toks); }, "prefill");
-            st != TRANSCRIBE_OK) {
-            return st;
-        }
-        dump_list(dg.dumps);
-        if (single && req.long_form && req.dump != DumpLevel::None) {
-            transcribe::debug::dump_tensor("dec.logits_raw", dg.logits, kTag);
-        }
-        std::vector<int32_t> am(static_cast<size_t>(P) * B);
-        if (req.token_probs) {
-            ggml_backend_tensor_get(dg.step_logprobs.front(), logprobs.data(), 0, B * sizeof(float));
-        }
-        ggml_backend_tensor_get(dg.argmax, am.data(), 0, am.size() * sizeof(int32_t));
-        for (int b = 0; b < B; ++b) {
-            next[b]           = am[static_cast<size_t>(b) * P + (P - 1)];
-            streams[b].n_past = P;
+        if (output.generated.empty() && !output.eos) {
+            stream.n_past = 0;
         }
     }
-
-    // ---- greedy steps ----
-    std::vector<int> active;
-    for (int b = 0; b < B; ++b) {
-        if (next[b] == eos) {
-            outs[b].eos = true;
-        } else {
-            outs[b].generated.push_back(next[b]);
-            if (req.token_probs) {
-                outs[b].logprobs.push_back(logprobs[b]);
+    if (!verify || (active.empty() && !outs.front().eos)) {
+        // ---- prefill (step 0) ----
+        std::vector<int32_t> next(B, 0);
+        std::vector<float>   logprobs(req.token_probs ? B : 0);
+        {
+            DecodeOptions opt;
+            opt.n_tok         = P;
+            opt.token_probs   = req.token_probs;
+            opt.force_vec_dot = force_for(P, B);
+            opt.dumps_decoder = single && !req.long_form && req.dump >= DumpLevel::Decoder;
+            opt.dumps_full    = single && !req.long_form && req.dump >= DumpLevel::Full;
+            if (const auto st = new_compute_ctx(s, 65536, 16384); st != TRANSCRIBE_OK) {
+                return st;
             }
-            if (P + 1 >= req.cap) {
-                outs[b].truncated = true;  // the sequence is full without eos
+            DecodeGraph          dg = build_decode_graph(s->compute_ctx, m->weights, hp, streams, opt);
+            std::vector<int32_t> toks;
+            toks.reserve(static_cast<size_t>(P) * B);
+            for (int b = 0; b < B; ++b) {
+                toks.insert(toks.end(), prompt.begin(), prompt.end());
+            }
+            if (const auto st = alloc_and_compute(
+                    s, dg.graph, [&]() { fill_decode_inputs(dg, hp, streams, P, toks); }, "prefill");
+                st != TRANSCRIBE_OK) {
+                return st;
+            }
+            dump_list(dg.dumps);
+            if (single && req.long_form && req.dump != DumpLevel::None) {
+                transcribe::debug::dump_tensor("dec.logits_raw", dg.logits, kTag);
+            }
+            std::vector<int32_t> am(static_cast<size_t>(P) * B);
+            if (req.token_probs) {
+                ggml_backend_tensor_get(dg.step_logprobs.front(), logprobs.data(), 0, B * sizeof(float));
+            }
+            ggml_backend_tensor_get(dg.argmax, am.data(), 0, am.size() * sizeof(int32_t));
+            for (int b = 0; b < B; ++b) {
+                next[b]           = am[static_cast<size_t>(b) * P + (P - 1)];
+                streams[b].n_past = P;
+            }
+        }
+
+        // ---- greedy steps ----
+        for (int b = 0; b < B; ++b) {
+            if (next[b] == eos) {
+                outs[b].eos = true;
             } else {
-                active.push_back(b);
+                outs[b].generated.push_back(next[b]);
+                if (req.token_probs) {
+                    outs[b].logprobs.push_back(logprobs[b]);
+                }
+                if (P + 1 >= req.cap) {
+                    outs[b].truncated = true;  // the sequence is full without eos
+                } else {
+                    active.push_back(b);
+                }
             }
         }
     }
@@ -1769,6 +2029,7 @@ transcribe_status transcribe_one(CohereV2Session * s,
         }
         Encoded       enc;
         EncodeOptions eo;
+        eo.draft             = rc.draft;
         eo.heads             = rc.want_words() || (m->caps.max_timestamp_kind == TRANSCRIBE_TIMESTAMPS_WORD &&
                                                    dump >= (long_form ? DumpLevel::Decoder : DumpLevel::Light));
         eo.dump              = dump;
@@ -1935,6 +2196,10 @@ transcribe_status run_batch(transcribe_session *          session,
     RunConfig rc;
     if (const auto st = make_run_config(s, m, params, rc); st != TRANSCRIBE_OK) {
         return st;
+    }
+    if (rc.draft) {
+        log_msg(TRANSCRIBE_LOG_LEVEL_WARN, "%s: draft unavailable for batch API, using normal decoding", kTag);
+        rc.draft = false;
     }
     const HParams & hp = m->hparams;
     ChunkerParams   cp;

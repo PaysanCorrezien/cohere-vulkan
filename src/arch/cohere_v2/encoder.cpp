@@ -529,6 +529,47 @@ EncoderGraph build_encoder_graph(ggml_context * ctx, const Weights & w, const HP
     ggml_set_output(eg.enc_dec_out);
     ggml_build_forward_expand(eg.graph, eg.enc_dec_out);
 
+    if (cfg.draft) {
+        auto weight = [&](const std::string & name) {
+            return ggml_get_tensor(cfg.draft, name.c_str());
+        };
+        auto linear = [&](ggml_tensor * input, const std::string & name) {
+            return ggml_add(ctx, ggml_mul_mat(ctx, weight(name + ".weight"), input), weight(name + ".bias"));
+        };
+        auto norm = [&](ggml_tensor * input, const std::string & name) {
+            return ggml_mul(ctx, ggml_rms_norm(ctx, input, 1.1920929e-7f), weight(name + ".weight"));
+        };
+        int    frames = t_valid;
+        auto * state  = linear(ggml_view_2d(ctx, fin, d, frames, fin->nb[1], 0), "in_proj");
+        for (int layer = 0; layer < 4; ++layer) {
+            if (layer == 2) {
+                frames *= 2;
+                state = ggml_reshape_2d(ctx, linear(state, "up"), 768, frames);
+            }
+            const std::string prefix =
+                std::string(layer < 2 ? "pre_blocks." : "blocks.") + std::to_string(layer % 2) + ".";
+            auto * h     = ggml_cont(ctx, ggml_transpose(ctx, norm(state, prefix + "norm1")));
+            h            = ggml_pad_ext(ctx, h, 3, 3, 0, 0, 0, 0, 0, 0);
+            h            = ggml_ssm_conv(ctx, ggml_reshape_3d(ctx, h, frames + 6, 768, 1),
+                                         ggml_reshape_2d(ctx, weight(prefix + "dwconv.weight"), 7, 768));
+            h            = ggml_add(ctx, ggml_reshape_2d(ctx, h, 768, frames), weight(prefix + "dwconv.bias"));
+            h            = linear(h, prefix + "pw1");
+            auto * gate  = ggml_view_2d(ctx, h, 768, frames, h->nb[1], 0);
+            auto * value = ggml_view_2d(ctx, h, 768, frames, h->nb[1], 768 * h->nb[0]);
+            state        = ggml_add(ctx, state,
+                                    linear(ggml_mul(ctx, ggml_silu(ctx, ggml_cont(ctx, gate)), value), prefix + "pw2"));
+        }
+        state = norm(state, "out_norm");
+        for (int offset = 0; offset < frames; offset += 128) {
+            auto * tile =
+                ggml_view_2d(ctx, state, 768, std::min(128, frames - offset), state->nb[1], offset * state->nb[1]);
+            auto * ids = ggml_argmax(ctx, linear(tile, "classifier"));
+            ggml_set_output(ids);
+            ggml_build_forward_expand(eg.graph, ids);
+            eg.draft_ids.push_back(ids);
+        }
+    }
+
     if (cfg.heads) {
         auto *        mel_input = cfg.group ? eg.tail_inputs.back() : eg.mel_in;
         const bool    lf_dump   = cfg.long_form && cfg.dump_level != DumpLevel::None;

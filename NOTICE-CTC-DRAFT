@@ -1,0 +1,8 @@
+Optional Cohere Transcribe 2B English CTC draft head (conv_2x_l4)
+Author: Deepesh Bansal (hitmannoob)
+Code: https://github.com/hitmannoob/cohere-transcribe-ctc-spec
+Weights: https://huggingface.co/d-s-b/cohere-transcribe-ctc-spec
+
+The author states in the public release post that the code, plugin and
+weights are licensed under Apache-2.0. The local GGUF conversion quantizes the linear
+layers to Q8_0. The optional weights are distributed separately.

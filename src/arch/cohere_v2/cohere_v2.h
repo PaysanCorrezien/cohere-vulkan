@@ -76,10 +76,13 @@ struct TimestampStorage {
 };
 
 struct CohereV2Model final : public transcribe_model {
-    HParams        hparams;
-    Weights        weights;
-    TextProcessor  text;
-    ggml_context * ctx_meta = nullptr;
+    HParams               hparams;
+    Weights               weights;
+    TextProcessor         text;
+    ggml_context *        draft_ctx = nullptr;
+    std::string           draft_path;
+    ggml_backend_buffer_t draft_buffer = nullptr;
+    ggml_context *        ctx_meta     = nullptr;
 
     transcribe::BackendPlan                plan;
     transcribe::load_common::WeightStorage weight_storage;

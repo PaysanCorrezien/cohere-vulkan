@@ -74,6 +74,7 @@ struct DecodeOptions {
     int  static_window = 0;
 
     bool token_probs = false;
+    bool verify      = false;
 
     // static_kv graphs: chain this many greedy steps in one graph (Metal
     // only, see model.cpp). Step j embeds step j - 1's argmax on the device,

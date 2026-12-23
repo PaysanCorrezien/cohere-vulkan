@@ -177,7 +177,7 @@ DecodeGraph build_decode_graph(ggml_context *                 ctx,
     ggml_set_input(dg.rope_sin);
     ggml_tensor * cos3 = ggml_reshape_3d(ctx, dg.rope_cos, hd, 1, R);
     ggml_tensor * sin3 = ggml_reshape_3d(ctx, dg.rope_sin, hd, 1, R);
-    if (n > 1) {
+    if (n > 1 && !opt.static_kv) {
         dg.causal_mask = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, streams[0].n_past + n, n);
         ggml_set_name(dg.causal_mask, "dec.causal_mask");
         ggml_set_input(dg.causal_mask);
@@ -187,13 +187,13 @@ DecodeGraph build_decode_graph(ggml_context *                 ctx,
         ggml_set_input(dg.rope_pos);
         for (int j = 0; j < n_steps; ++j) {
             for (int s = 0; s < B; ++s) {
-                ggml_tensor * ki = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, 1);
+                ggml_tensor * ki = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, n);
                 if (!streams[s].cache->flash) {
-                    ggml_tensor * vi = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, static_cast<int64_t>(hd) * Hkv);
+                    ggml_tensor * vi = ggml_new_tensor_1d(ctx, GGML_TYPE_I64, static_cast<int64_t>(hd) * Hkv * n);
                     ggml_set_input(vi);
                     dg.v_idx.push_back(vi);
                 }
-                ggml_tensor * km = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, window(j, streams[s].cache->n_ctx), 1);
+                ggml_tensor * km = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, window(j, streams[s].cache->n_ctx), n);
                 ggml_set_input(ki);
                 ggml_set_input(km);
                 dg.k_idx.push_back(ki);
@@ -288,13 +288,17 @@ DecodeGraph build_decode_graph(ggml_context *                 ctx,
                                            ggml_view_2d(ctx, c.self_v, 1, static_cast<int64_t>(N) * hd * Hkv,
                                                         ggml_element_size(c.self_v), voff);
                         }
-                        const size_t  ii = static_cast<size_t>(j) * B + s;
-                        ggml_tensor * kw = ggml_set_rows(ctx, kl, ggml_reshape_3d(ctx, ks, hd, 1, Hkv), dg.k_idx[ii]);
-                        auto *        vw =
-                            c.flash ?
-                                ggml_set_rows(ctx, vl, ggml_reshape_3d(ctx, vs, hd, 1, Hkv), dg.k_idx[ii]) :
-                                ggml_set_rows(ctx, vl, ggml_reshape_2d(ctx, vs, 1, static_cast<int64_t>(hd) * Hkv),
-                                              dg.v_idx[ii]);
+                        const size_t ii   = static_cast<size_t>(j) * B + s;
+                        auto         rows = [&](ggml_tensor * t) {
+                            return n == 1 ? ggml_reshape_3d(ctx, t, hd, 1, Hkv) :
+                                            ggml_cont(ctx, ggml_permute(ctx, t, 0, 2, 1, 3));
+                        };
+                        auto * kw   = ggml_set_rows(ctx, kl, rows(ks), dg.k_idx[ii]);
+                        auto * vw   = c.flash ? ggml_set_rows(ctx, vl, rows(vs), dg.k_idx[ii]) :
+                                                ggml_set_rows(ctx, vl,
+                                                              ggml_reshape_2d(ctx, n > 1 ? ggml_cont(ctx, vs) : vs, 1,
+                                                                              static_cast<int64_t>(hd) * Hkv * n),
+                                                              dg.v_idx[ii]);
                         kl          = kw;
                         vl          = vw;
                         const int W = window(j, N);
@@ -384,14 +388,15 @@ DecodeGraph build_decode_graph(ggml_context *                 ctx,
             const int64_t vocab  = dg.logits->ne[0];
             ggml_tensor * rows   = dg.logits;
             ggml_tensor * chosen = dg.argmax;
-            if (n > 1) {
+            if (n > 1 && !opt.verify) {
                 rows   = ggml_cont(ctx, ggml_view_2d(ctx, rows, vocab, B, n * rows->nb[1], (n - 1) * rows->nb[1]));
                 chosen = ggml_cont(ctx, ggml_view_2d(ctx, chosen, 1, B, n * chosen->nb[0], (n - 1) * chosen->nb[0]));
             }
-            auto * probs = ggml_soft_max(ctx, rows);
-            auto * selected =
-                ggml_get_rows(ctx, ggml_reshape_3d(ctx, probs, 1, vocab, B), ggml_reshape_2d(ctx, chosen, 1, B));
-            auto * logprob = ggml_log(ctx, selected);
+            const int count    = opt.verify ? R : B;
+            auto *    probs    = ggml_soft_max(ctx, rows);
+            auto *    selected = ggml_get_rows(ctx, ggml_reshape_3d(ctx, probs, 1, vocab, count),
+                                               ggml_reshape_2d(ctx, chosen, 1, count));
+            auto *    logprob  = ggml_log(ctx, selected);
             ggml_set_output(logprob);
             dg.step_logprobs.push_back(logprob);
             ggml_build_forward_expand(dg.graph, logprob);
@@ -439,10 +444,35 @@ void fill_static_step_inputs(const DecodeGraph &            dg,
                              const HParams &                hp,
                              const std::vector<DecStream> & streams,
                              const std::vector<int32_t> &   tokens) {
-    const int            B       = static_cast<int>(streams.size());
-    const int            hd      = hp.dec_head_dim;
-    const int            Hkv     = hp.dec_n_kv_heads;
-    const int            n_steps = static_cast<int>(dg.step_argmax.size());
+    const int B       = static_cast<int>(streams.size());
+    const int hd      = hp.dec_head_dim;
+    const int Hkv     = hp.dec_n_kv_heads;
+    const int n_steps = static_cast<int>(dg.step_argmax.size());
+    if (tokens.size() > static_cast<size_t>(B)) {
+        const int            n        = static_cast<int>(tokens.size());
+        const int            past     = streams[0].n_past;
+        const int            capacity = streams[0].cache->n_ctx;
+        const int            width    = dg.kv_mask.front()->ne[0];
+        std::vector<int32_t> positions(n);
+        std::vector<int64_t> keys(n), values(dg.v_idx.empty() ? 0 : n * hd * Hkv);
+        std::vector<float>   mask(n * width, -INFINITY);
+        for (int i = 0; i < n; ++i) {
+            positions[i] = past + i;
+            keys[i]      = past + i;
+            std::fill_n(mask.begin() + i * width, past + i + 1, 0.0f);
+            for (int e = 0; !values.empty() && e < hd * Hkv; ++e) {
+                values[i * hd * Hkv + e] = past + i + int64_t(capacity) * e;
+            }
+        }
+        ggml_backend_tensor_set(dg.tokens, tokens.data(), 0, n * sizeof(int32_t));
+        ggml_backend_tensor_set(dg.rope_pos, positions.data(), 0, n * sizeof(int32_t));
+        ggml_backend_tensor_set(dg.k_idx.front(), keys.data(), 0, n * sizeof(int64_t));
+        if (!values.empty()) {
+            ggml_backend_tensor_set(dg.v_idx.front(), values.data(), 0, values.size() * sizeof(int64_t));
+        }
+        ggml_backend_tensor_set(dg.kv_mask.front(), mask.data(), 0, mask.size() * sizeof(float));
+        return;
+    }
     std::vector<int32_t> pos(static_cast<size_t>(B) * n_steps);
     for (int j = 0; j < n_steps; ++j) {
         for (int s = 0; s < B; ++s) {
