@@ -274,9 +274,9 @@ int run_asr_batch(const cli_args & args, std::ofstream * output) {
 
     struct transcribe_model_load_params mp;
     transcribe_model_load_params_init(&mp);
-    mp.backend = args.backend;
-    mp.device  = args.device_index >= 0 ? transcribe_device_get(args.device_index) : nullptr;
-    mp.no_mmap = args.no_mmap;
+    mp.backend      = args.backend;
+    mp.device       = args.device_index >= 0 ? transcribe_device_get(args.device_index) : nullptr;
+    mp.no_mmap      = args.no_mmap;
     mp.adapter_path = args.adapter_path.empty() ? nullptr : args.adapter_path.c_str();
     if (args.device_index >= 0 && mp.device == nullptr) {
         std::fprintf(stderr, "error: --device index %d is not available\n", args.device_index);
@@ -887,8 +887,8 @@ int run_asr_file(const cli_args &           args,
                 struct transcribe_timings t;
                 transcribe_timings_init(&t);
                 (void) transcribe_get_timings(ctx, &t);
-                std::fprintf(stderr, "run-timings: %.2f %.2f %.2f\n", t.mel_ms + t.encode_ms + t.decode_ms,
-                             t.encode_ms, t.decode_ms);
+                std::fprintf(stderr, "run-timings: %.2f %.2f %.2f\n", t.mel_ms + t.encode_ms + t.decode_ms, t.encode_ms,
+                             t.decode_ms);
             }
         }
     }
