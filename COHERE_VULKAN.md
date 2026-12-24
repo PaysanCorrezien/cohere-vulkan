@@ -59,7 +59,7 @@ A faster NVMe drive shortens that first read; it does not change the cached time
 column: the system can take it back at any time, but it needs up to the size of the model file to keep these speeds.
 
 Token probabilities are on by default (`--no-token-probs` turns them off). Word timestamps are off by default
-(`--timestamps word` turns them on; it costs memory and disables the draft head).
+(`--timestamps word` turns them on; it costs memory).
 
 Files:
 
@@ -150,6 +150,10 @@ The Intel-specific switches are gated on `INTEL_XE2`; the other changes apply to
 `A^T`, `(2B)^T` and `scale = magnitude / ||W + 2BA||`. The loader merges
 `W' = diag(scale)(W + 2BA)` and re-quantizes to the weight's type before packing.
 Set `TRANSCRIBE_COHERE_V2_ADAPTER_SAVE=out.gguf` to keep the merged model.
+It loads as fast as the base file, and its encoder can be read from disk.
+
+From code, `transcribe_model_load_params` has the same options: `adapter_save_path`, `draft_path`,
+`encoder_paged_percent` and `encoder_page_group`.
 
 ## Build
 

@@ -11,7 +11,7 @@
 // Stable digest of the ABI surface (structs, enums, macros, layout,
 // prototypes), computed by the Python oracle and pinned here so a header
 // ABI change turns this binding's drift check red for conscious review.
-export const PUBLIC_HEADER_HASH = "bbf5386cbd965136";
+export const PUBLIC_HEADER_HASH = "c4856dddf03434cf";
 
 // === enum constants ===
 export const TRANSCRIBE_OK = 0;
@@ -157,6 +157,7 @@ export const TRANSCRIBE_BACKEND_MASK_METAL = 2;
 export const TRANSCRIBE_BACKEND_MASK_OTHER = 2147483648;
 export const TRANSCRIBE_BACKEND_MASK_ROCM = 16;
 export const TRANSCRIBE_BACKEND_MASK_VULKAN = 4;
+export const TRANSCRIBE_EXT_KIND_COHERE_V2_RUN = 1314009667;
 export const TRANSCRIBE_EXT_KIND_MOONSHINE_STREAMING_STREAM = 1414746957;
 export const TRANSCRIBE_EXT_KIND_NEMOTRON3_DIAR_DIARIZE = 1145320270;
 export const TRANSCRIBE_EXT_KIND_PARAKEET_BUFFERED_STREAM = 1396853584;
@@ -170,7 +171,7 @@ export const STRUCT_LAYOUT: Record<string, StructLayout> = {
   'transcribe_ext': { size: 16, align: 8, offsets: {'size': 0, 'kind': 8} },
   'transcribe_backend_init_params': { size: 24, align: 8, offsets: {'struct_size': 0, 'artifact_dir': 8, 'allowed_backends': 16} },
   'transcribe_device_info': { size: 72, align: 8, offsets: {'struct_size': 0, 'name': 8, 'description': 16, 'kind': 24, 'device_id': 32, 'memory_total': 40, 'memory_free': 48, 'device_type': 56, 'device_uuid': 64} },
-  'transcribe_model_load_params': { size: 32, align: 8, offsets: {'struct_size': 0, 'backend': 8, 'device': 16, 'no_mmap': 24, 'metadata_only': 25} },
+  'transcribe_model_load_params': { size: 64, align: 8, offsets: {'struct_size': 0, 'backend': 8, 'device': 16, 'no_mmap': 24, 'metadata_only': 25, 'adapter_path': 32, 'adapter_save_path': 40, 'draft_path': 48, 'encoder_paged_percent': 56, 'encoder_page_group': 60} },
   'transcribe_session_params': { size: 24, align: 8, offsets: {'struct_size': 0, 'n_threads': 8, 'kv_type': 12, 'n_ctx': 16} },
   'transcribe_run_params': { size: 112, align: 8, offsets: {'struct_size': 0, 'task': 8, 'timestamps': 12, 'pnc': 16, 'itn': 20, 'diarize': 24, 'language': 32, 'target_language': 40, 'keep_special_tags': 48, 'family': 56, 'spec_k_drafts': 64, 'vocabulary': 72, 'n_vocabulary': 80, 'prompt': 88, 'prefix': 96, 'transcript_style': 104} },
   'transcribe_capabilities': { size: 56, align: 8, offsets: {'struct_size': 0, 'native_sample_rate': 8, 'n_languages': 12, 'languages': 16, 'max_timestamp_kind': 24, 'supports_language_detect': 28, 'supports_translate': 29, 'supports_streaming': 30, 'supports_spec_decode': 31, 'max_audio_ms': 32, 'n_translate_target_languages': 40, 'translate_target_languages': 48} },
@@ -183,6 +184,7 @@ export const STRUCT_LAYOUT: Record<string, StructLayout> = {
   'transcribe_word': { size: 48, align: 8, offsets: {'struct_size': 0, 't0_ms': 8, 't1_ms': 16, 'seg_index': 24, 'first_token': 28, 'n_tokens': 32, 'text': 40} },
   'transcribe_token': { size: 48, align: 8, offsets: {'struct_size': 0, 'id': 8, 'p': 12, 't0_ms': 16, 't1_ms': 24, 'seg_index': 32, 'word_index': 36, 'text': 40} },
   'transcribe_speaker_segment': { size: 32, align: 8, offsets: {'struct_size': 0, 't0_ms': 8, 't1_ms': 16, 'speaker_id': 24, 'p': 28} },
+  'transcribe_cohere_v2_run_ext': { size: 24, align: 8, offsets: {'ext': 0, 'disable_token_probs': 16} },
   'transcribe_diarize_info': { size: 24, align: 8, offsets: {'struct_size': 0, 'sample_rate': 8, 'max_speakers': 12, 'supports_streaming': 16} },
   'transcribe_diarize_session_params': { size: 16, align: 8, offsets: {'struct_size': 0, 'n_threads': 8} },
   'transcribe_diarize_params': { size: 16, align: 8, offsets: {'struct_size': 0, 'family': 8} },
@@ -254,7 +256,7 @@ export function defineTypes(koffi: any): Record<string, any> {
   T['transcribe_ext'] = koffi.struct({ size: 'uint64_t', kind: 'uint32_t' });
   T['transcribe_backend_init_params'] = koffi.struct({ struct_size: 'uint64_t', artifact_dir: 'char *', allowed_backends: 'uint32_t' });
   T['transcribe_device_info'] = koffi.struct({ struct_size: 'uint64_t', name: 'char *', description: 'char *', kind: 'char *', device_id: 'char *', memory_total: 'uint64_t', memory_free: 'uint64_t', device_type: 'int', device_uuid: 'char *' });
-  T['transcribe_model_load_params'] = koffi.struct({ struct_size: 'uint64_t', backend: 'int', device: 'void *', no_mmap: 'bool', metadata_only: 'bool' });
+  T['transcribe_model_load_params'] = koffi.struct({ struct_size: 'uint64_t', backend: 'int', device: 'void *', no_mmap: 'bool', metadata_only: 'bool', adapter_path: 'char *', adapter_save_path: 'char *', draft_path: 'char *', encoder_paged_percent: 'int', encoder_page_group: 'int' });
   T['transcribe_session_params'] = koffi.struct({ struct_size: 'uint64_t', n_threads: 'int', kv_type: 'int', n_ctx: 'int32_t' });
   T['transcribe_run_params'] = koffi.struct({ struct_size: 'uint64_t', task: 'int', timestamps: 'int', pnc: 'int', itn: 'int', diarize: 'int', language: 'char *', target_language: 'char *', keep_special_tags: 'bool', family: 'void *', spec_k_drafts: 'int32_t', vocabulary: 'void *', n_vocabulary: 'int32_t', prompt: 'char *', prefix: 'char *', transcript_style: 'int' });
   T['transcribe_capabilities'] = koffi.struct({ struct_size: 'uint64_t', native_sample_rate: 'int32_t', n_languages: 'int', languages: 'void *', max_timestamp_kind: 'int', supports_language_detect: 'bool', supports_translate: 'bool', supports_streaming: 'bool', supports_spec_decode: 'bool', max_audio_ms: 'int64_t', n_translate_target_languages: 'int', translate_target_languages: 'void *' });
@@ -267,6 +269,7 @@ export function defineTypes(koffi: any): Record<string, any> {
   T['transcribe_word'] = koffi.struct({ struct_size: 'uint64_t', t0_ms: 'int64_t', t1_ms: 'int64_t', seg_index: 'int', first_token: 'int', n_tokens: 'int', text: 'char *' });
   T['transcribe_token'] = koffi.struct({ struct_size: 'uint64_t', id: 'int', p: 'float', t0_ms: 'int64_t', t1_ms: 'int64_t', seg_index: 'int', word_index: 'int', text: 'char *' });
   T['transcribe_speaker_segment'] = koffi.struct({ struct_size: 'uint64_t', t0_ms: 'int64_t', t1_ms: 'int64_t', speaker_id: 'int32_t', p: 'float' });
+  T['transcribe_cohere_v2_run_ext'] = koffi.struct({ ext: T['transcribe_ext'], disable_token_probs: 'bool' });
   T['transcribe_diarize_info'] = koffi.struct({ struct_size: 'uint64_t', sample_rate: 'int32_t', max_speakers: 'int32_t', supports_streaming: 'bool' });
   T['transcribe_diarize_session_params'] = koffi.struct({ struct_size: 'uint64_t', n_threads: 'int32_t' });
   T['transcribe_diarize_params'] = koffi.struct({ struct_size: 'uint64_t', family: 'void *' });
@@ -320,6 +323,7 @@ export const FUNCTION_SIGNATURES: Record<string, FnSig> = {
   'transcribe_batch_status': { ret: 'transcribe_status', args: ['const struct transcribe_session *', 'int'] },
   'transcribe_capabilities_init': { ret: 'void', args: ['struct transcribe_capabilities *'] },
   'transcribe_close': { ret: 'void', args: ['struct transcribe_session *'] },
+  'transcribe_cohere_v2_run_ext_init': { ret: 'void', args: ['struct transcribe_cohere_v2_run_ext *'] },
   'transcribe_detected_language': { ret: 'const char *', args: ['const struct transcribe_session *'] },
   'transcribe_device_count': { ret: 'int', args: [] },
   'transcribe_device_get': { ret: 'transcribe_device_t', args: ['int'] },

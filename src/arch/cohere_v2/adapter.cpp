@@ -226,7 +226,7 @@ bool save_merged(const std::string & base, const char * out, const std::vector<g
 
 }  // namespace
 
-transcribe_status merge_dora_adapter(Weights & w, const char * path, const std::string & base_path) {
+transcribe_status merge_dora_adapter(Weights & w, const char * path, const std::string & base_path, const char * save) {
     std::vector<float> data;
     bool               upper = false;
     if (!read_adapter(path, data, upper)) {
@@ -256,7 +256,10 @@ transcribe_status merge_dora_adapter(Weights & w, const char * path, const std::
             return TRANSCRIBE_ERR_GGUF;
         }
     }
-    if (const char * save = std::getenv("TRANSCRIBE_COHERE_V2_ADAPTER_SAVE"); save != nullptr && save[0] != '\0') {
+    if (save == nullptr) {
+        save = std::getenv("TRANSCRIBE_COHERE_V2_ADAPTER_SAVE");
+    }
+    if (save != nullptr && save[0] != '\0') {
         if (!save_merged(base_path, save, targets)) {
             return TRANSCRIBE_ERR_INVALID_ARG;
         }

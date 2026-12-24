@@ -80,6 +80,7 @@ struct CohereV2Model final : public transcribe_model {
     Weights               weights;
     TextProcessor         text;
     ggml_context *        draft_ctx = nullptr;
+    std::string           draft_request;
     std::string           draft_path;
     ggml_backend_buffer_t draft_buffer = nullptr;
     ggml_context *        ctx_meta     = nullptr;

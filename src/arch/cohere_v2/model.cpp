@@ -566,7 +566,16 @@ transcribe_status load_weights(Loader & loader, const transcribe_model_load_para
         owned_params.no_mmap = true;
         params               = &owned_params;
     }
-    int resident = m->hparams.enc_n_layers;
+    const int paged_percent = params != nullptr ? params->encoder_paged_percent : 0;
+    const int page_group    = params != nullptr ? params->encoder_page_group : 0;
+    if (paged_percent < 0 || paged_percent > 100 || page_group < 0 || page_group > 16) {
+        log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: invalid encoder paging options", kTag);
+        return TRANSCRIBE_ERR_INVALID_ARG;
+    }
+    if (params != nullptr && params->draft_path != nullptr) {
+        m->draft_request = params->draft_path;
+    }
+    int resident = m->hparams.enc_n_layers - (m->hparams.enc_n_layers * paged_percent + 99) / 100;
     if (const char * value = std::getenv("TRANSCRIBE_COHERE_V2_RESIDENT_BLOCKS"); value && *value) {
         const auto end    = value + std::strlen(value);
         const auto result = std::from_chars(value, end, resident);
@@ -585,7 +594,7 @@ transcribe_status load_weights(Loader & loader, const transcribe_model_load_para
         m->pages->resident    = resident;
         m->pages->promote     = promotes_weights(*m);
         // Nano did not recover enough transfer time to justify holding extra states.
-        m->pages->group_limit = m->hparams.enc_n_layers == 24 ? 1 : 4;
+        m->pages->group_limit = page_group > 0 ? page_group : m->hparams.enc_n_layers == 24 ? 1 : 4;
         if (const char * value = std::getenv("TRANSCRIBE_COHERE_V2_PAGE_GROUP"); value && *value) {
             const auto end    = value + std::strlen(value);
             auto &     limit  = m->pages->group_limit;
@@ -603,7 +612,8 @@ transcribe_status load_weights(Loader & loader, const transcribe_model_load_para
         return st;
     }
     if (adapter != nullptr && adapter[0] != '\0') {
-        if (const auto st = merge_dora_adapter(m->weights, adapter, loader.path()); st != TRANSCRIBE_OK) {
+        if (const auto st = merge_dora_adapter(m->weights, adapter, loader.path(), params->adapter_save_path);
+            st != TRANSCRIBE_OK) {
             return st;
         }
     }
@@ -803,14 +813,16 @@ transcribe_status make_run_config(CohereV2Session *             s,
         rc.ts_kind = TRANSCRIBE_TIMESTAMPS_WORD;
     }
     rc.dump           = resolve_dump_level();
-    const char * path = std::getenv("TRANSCRIBE_COHERE_V2_DRAFT");
-    rc.draft          = path && *path && style == "verbatim" && rc.language == "en" && !rc.want_words() &&
-                        rc.dump == DumpLevel::None && m->plan.primary_kind == transcribe::BackendKind::Vulkan;
+    const char * path = m->draft_request.empty() ? std::getenv("TRANSCRIBE_COHERE_V2_DRAFT") : m->draft_request.c_str();
+    rc.draft          = path && *path && rc.language == "en" && rc.dump == DumpLevel::None &&
+                        m->plan.primary_kind == transcribe::BackendKind::Vulkan;
 
     if (path && *path && (!rc.draft || !load_draft(*m, path))) {
-        log_msg(TRANSCRIBE_LOG_LEVEL_WARN,
-                "%s: draft unavailable, using normal decoding. Requires an English verbatim head made for this model "
-                "and Vulkan, without word timestamps or dumps",
+        // draft_path documents these runs as normal; the variable is a request to check.
+        const bool expected = !rc.draft && !m->draft_request.empty();
+        log_msg(expected ? TRANSCRIBE_LOG_LEVEL_DEBUG : TRANSCRIBE_LOG_LEVEL_WARN,
+                "%s: draft unavailable, using normal decoding. Requires English, Vulkan, no dumps and a head made for "
+                "this model",
                 kTag);
         rc.draft = false;
     }

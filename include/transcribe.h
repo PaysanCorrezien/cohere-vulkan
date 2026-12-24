@@ -1125,6 +1125,23 @@ TRANSCRIBE_API transcribe_device_t transcribe_model_device(const struct transcri
  *          (NULL = none). Supported by cohere_v2 for the nano-dora-v1
  *          safetensors format; other families ignore it.
  *          Forces no_mmap for the merged load.
+ *
+ * adapter_save_path: with adapter_path, also writes the merged model here as
+ *          a GGUF of the base file's size and layout (NULL = do not write).
+ *          Loading that file later skips the merge. A failed write fails the
+ *          load and may leave a partial file.
+ *
+ * draft_path: optional GGUF draft head made for this model (NULL = none).
+ *          Supported by cohere_v2 on Vulkan for English; other runs, and a
+ *          head that does not match, decode normally.
+ *
+ * encoder_paged_percent: share of the encoder blocks, 0 to 100, read from the
+ *          model file for each pass instead of staying loaded. Saves memory
+ *          and slows short clips. Supported by cohere_v2 on Vulkan and CPU,
+ *          without adapter_path.
+ *
+ * encoder_page_group: with paging, how many audio pieces (1 to 16) share one
+ *          pass over the paged blocks. 0 uses the model's default.
  */
 struct transcribe_model_load_params {
     uint64_t                   struct_size;
@@ -1133,6 +1150,10 @@ struct transcribe_model_load_params {
     bool                       no_mmap;
     bool                       metadata_only;
     const char *               adapter_path;
+    const char *               adapter_save_path;
+    const char *               draft_path;
+    int                        encoder_paged_percent;
+    int                        encoder_page_group;
 };
 
 TRANSCRIBE_API void transcribe_model_load_params_init(struct transcribe_model_load_params * params);
