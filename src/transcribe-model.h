@@ -45,6 +45,9 @@ struct transcribe_model {
     // hooks) and validated by resolve_roles.
     uint32_t roles = 0;
 
+    // Families that accept TOKEN as an alias for WORD still report WORD as their maximum.
+    bool token_as_word = false;
+
     // Identification, both surfaced via the public string accessors.
     // variant is whatever the family decided (loader leaves it empty if
     // stt.variant was absent; the family supplies a default).

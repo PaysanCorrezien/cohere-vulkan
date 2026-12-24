@@ -440,6 +440,12 @@ static void test_init_macros(void) {
     CHECK(wtr.t1_ms == 0);
     CHECK(wtr.n_fallbacks == 0);
 
+    struct transcribe_cohere_v2_run_ext cohere;
+    transcribe_cohere_v2_run_ext_init(&cohere);
+    CHECK(cohere.ext.size == sizeof(cohere));
+    CHECK(cohere.ext.kind == TRANSCRIBE_EXT_KIND_COHERE_V2_RUN);
+    CHECK(!cohere.disable_token_probs);
+
     /* Whisper run extension: kind + size wired by the init function,
      * and the field defaults match the family's shipping recipe. */
     struct transcribe_whisper_run_ext wrx;

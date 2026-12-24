@@ -6,6 +6,7 @@
 #extension GL_EXT_control_flow_attributes : require
 
 const uint num_threads = 128;
+layout(constant_id = 0) const bool swiglu = false;
 
 layout(local_size_x = num_threads, local_size_y = 1, local_size_z = 1) in;
 
@@ -14,6 +15,19 @@ void main() {
 
     // num_threads * num_iter must equal 512, to match the wg_denoms and get_idx calculation
     const uint num_iter = 4;
+
+    if (swiglu) {
+        [[unroll]] for (uint i = 0; i < num_iter; ++i, idx += num_threads) {
+            if (idx < p.ne) {
+                uint row = fastdiv(idx, p.ne0_0mp, fastdiv_L(p.ne0_Ls, 2));
+                uint gate = idx + row * p.ne00;
+                float a = float(data_a[gate]);
+                float b = float(data_a[gate + p.ne00]);
+                data_d[idx] = D_TYPE(a / (1.0f + exp(-a)) * b);
+            }
+        }
+        return;
+    }
 
     // fast path for when all four iterations are in-bounds
     if (idx + (num_iter-1)*num_threads < p.ne) {

@@ -12,6 +12,32 @@ The port was validated on Cohere's pre-release checkpoints; the released
 weights are byte-identical (`model.safetensors` sha256 `4b59b6ce...` nano,
 `fa297096...` 2B).
 
+## Greedy token confidence
+
+Both variants return text tokens by default through `transcribe_get_token`
+and `transcribe_batch_get_token`. Each row includes the vocabulary ID,
+decoded fragment, segment index and conditional probability `p`. Prompt,
+control and EOS tokens are excluded. With word timestamps, each token has
+its word's index and times, and each word has its token span
+(`first_token`, `n_tokens`); if the aligner split the text into a different
+number of words, `word_index` is -1. Otherwise token times are zero. A UTF-8 character split across byte tokens appears
+on its final byte's row.
+
+The decoder gathers the greedy maximum from a max-shifted softmax and
+takes its log on the compute backend. The selected probability is at least
+1 / vocabulary size. Only one extra float per stream and step is read back.
+Use `log(token.p)` for a log probability at public API precision.
+
+To skip both computation and token rows, pass `--no-token-probs` or include
+`<transcribe/cohere_v2.h>` and attach the extension for the duration of the run.
+
+```c
+struct transcribe_cohere_v2_run_ext options;
+transcribe_cohere_v2_run_ext_init(&options);
+options.disable_token_probs = true;
+params.family = &options.ext;
+```
+
 ## Identity
 
 - Family key: `cohere_v2` (a new family, not a variant of `cohere`)

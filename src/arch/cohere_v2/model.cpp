@@ -15,17 +15,21 @@
 #include "ggml.h"
 #include "gguf.h"
 #include "longform.h"
+#include "paging.h"
 #include "text.h"
 #include "transcribe-arch.h"
 #include "transcribe-backend.h"
 #include "transcribe-batch-util.h"
 #include "transcribe-debug.h"
 #include "transcribe-env.h"
+#include "transcribe-flash-policy.h"
 #include "transcribe-load-common.h"
 #include "transcribe-loader.h"
 #include "transcribe-log.h"
 #include "transcribe-mel.h"
 #include "transcribe-meta.h"
+#include "transcribe-path.h"
+#include "transcribe/cohere_v2.h"
 #include "weights.h"
 
 #include <algorithm>
@@ -36,6 +40,7 @@
 #include <cstring>
 #include <fstream>
 #include <functional>
+#include <future>
 #include <initializer_list>
 #include <memory>
 #include <string>
@@ -50,7 +55,16 @@ extern const Arch arch;
 static_assert(std::is_base_of_v<transcribe_model, CohereV2Model>);
 static_assert(std::is_base_of_v<transcribe_session, CohereV2Session>);
 
+CohereV2Model::CohereV2Model() = default;
+
 CohereV2Model::~CohereV2Model() {
+    if (draft_buffer) {
+        safe_buffer_free(draft_buffer);
+    }
+    if (draft_ctx) {
+        ggml_free(draft_ctx);
+    }
+    pages.reset();
     if (f32_ctx != nullptr) {
         ggml_free(f32_ctx);
         f32_ctx = nullptr;
@@ -75,6 +89,7 @@ CohereV2Model::~CohereV2Model() {
         ggml_free(ctx_meta);
         ctx_meta = nullptr;
     }
+    heads.reset();
     weight_storage.reset();
     for (auto it = plan.scheduler_list.rbegin(); it != plan.scheduler_list.rend(); ++it) {
         safe_backend_free(*it);
@@ -257,7 +272,30 @@ transcribe_status prepare_batch_norm(CohereV2Model & m) {
             alpha[c]           = invstd * w[c];
             beta[c]            = bias[c] - rm[c] * alpha[c];
         }
-        ggml_backend_tensor_set(b.conv_bn_alpha, alpha.data(), 0, nb);
+        // Adapter export has completed. Only mutate writable device tensors, including
+        // the depthwise kernels kept resident by the paged loader.
+        if (m.plan.primary_kind == transcribe::BackendKind::Vulkan && b.conv_dw_w->type == GGML_TYPE_F32 &&
+            !m.weight_storage.is_mapped(b.conv_dw_w)) {
+            const int          taps = m.hparams.enc_conv_kernel;
+            std::vector<float> kernel(size_t(d) * taps);
+            ggml_backend_tensor_get(b.conv_dw_w, kernel.data(), 0, kernel.size() * sizeof(float));
+            if (b.conv_dw_b) {
+                ggml_backend_tensor_get(b.conv_dw_b, bias.data(), 0, nb);
+            }
+            for (int c = 0; c < d; ++c) {
+                for (int j = 0; j < taps; ++j) {
+                    kernel[c * taps + j] *= alpha[c];
+                }
+                if (b.conv_dw_b) {
+                    beta[c] += bias[c] * alpha[c];
+                }
+            }
+            ggml_backend_tensor_set(b.conv_dw_w, kernel.data(), 0, kernel.size() * sizeof(float));
+            b.conv_dw_b     = b.conv_bn_beta;
+            b.conv_bn_alpha = nullptr;
+        } else {
+            ggml_backend_tensor_set(b.conv_bn_alpha, alpha.data(), 0, nb);
+        }
         ggml_backend_tensor_set(b.conv_bn_beta, beta.data(), 0, nb);
     }
     return TRANSCRIBE_OK;
@@ -368,6 +406,16 @@ transcribe_status load_header(Loader &                             loader,
     if (const auto st = read_capability_kv(loader.gguf(), m->caps); st != TRANSCRIBE_OK) {
         return st;
     }
+    bool word_timestamps = true;
+    if (const auto st =
+            read_optional_bool_kv(loader.gguf(), "stt.capability.word_timestamps", kTag, true, word_timestamps);
+        st != TRANSCRIBE_OK) {
+        return st;
+    }
+    m->token_as_word = word_timestamps;
+    if (!word_timestamps) {
+        m->caps.max_timestamp_kind = TRANSCRIBE_TIMESTAMPS_SEGMENT;
+    }
     if (const auto st = read_languages_kv(loader.gguf(), *m); st != TRANSCRIBE_OK) {
         return st;
     }
@@ -390,6 +438,62 @@ transcribe_status load_header(Loader &                             loader,
     // piece's transcript; reaching it is reported as OUTPUT_TRUNCATED.
 
     *out_model = m.release();
+    return TRANSCRIBE_OK;
+}
+
+// ggml allocates every tensor in a context. Partition the metadata before
+// allocation so ordinary transcription never reserves space for the heads.
+static ggml_context * select_weights(ggml_context * all, bool heads) {
+    size_t count = 0;
+    for (auto * t = ggml_get_first_tensor(all); t; t = ggml_get_next_tensor(all, t)) {
+        if ((std::strncmp(t->name, "ts.", 3) == 0) == heads) {
+            ++count;
+        }
+    }
+    if (count == 0) {
+        return nullptr;
+    }
+    ggml_context * ctx = ggml_init({ count * ggml_tensor_overhead(), nullptr, true });
+    if (ctx) {
+        for (auto * t = ggml_get_first_tensor(all); t; t = ggml_get_next_tensor(all, t)) {
+            if ((std::strncmp(t->name, "ts.", 3) == 0) == heads) {
+                ggml_set_name(ggml_dup_tensor(ctx, t), t->name);
+            }
+        }
+    }
+    return ctx;
+}
+
+static transcribe_status ensure_timestamp_heads(CohereV2Model & m) {
+    if (m.heads) {
+        return TRANSCRIBE_OK;
+    }
+    if (!path_is_present(m.model_path.c_str())) {
+        return TRANSCRIBE_ERR_FILE_NOT_FOUND;
+    }
+    ggml_context *                                      meta = nullptr;
+    std::unique_ptr<gguf_context, decltype(&gguf_free)> file(gguf_init_from_file(m.model_path.c_str(), { true, &meta }),
+                                                             gguf_free);
+    std::unique_ptr<ggml_context, decltype(&ggml_free)> all(meta, ggml_free);
+    if (!file || !all) {
+        return TRANSCRIBE_ERR_GGUF;
+    }
+    auto heads = std::make_unique<TimestampStorage>();
+    heads->ctx.reset(select_weights(all.get(), true));
+    TimestampWeights weights;
+    if (!heads->ctx || build_timestamp_weights(heads->ctx.get(), m.hparams, weights) != TRANSCRIBE_OK) {
+        return TRANSCRIBE_ERR_GGUF;
+    }
+    transcribe_model_load_params params{};
+    transcribe_model_load_params_init(&params);
+    params.no_mmap = m.no_mmap;
+    if (const auto st = load_common::load_weights(m.model_path, file.get(), heads->ctx.get(), m.plan, &params, kTag,
+                                                  heads->storage);
+        st != TRANSCRIBE_OK) {
+        return st;
+    }
+    m.weights.heads = std::move(weights);
+    m.heads         = std::move(heads);
     return TRANSCRIBE_OK;
 }
 
@@ -424,26 +528,33 @@ transcribe_status load_weights(Loader & loader, const transcribe_model_load_para
         m->mel.emplace(cfg);
     }
 
-    gguf_init_params gp{};
-    gp.no_alloc              = true;
-    gp.ctx                   = &m->ctx_meta;
-    gguf_context * gguf_data = gguf_init_from_file(loader.path().c_str(), gp);
-    if (gguf_data == nullptr) {
+    m->model_path = std::filesystem::absolute(path_from_utf8(loader.path())).u8string();
+    m->no_mmap    = params && params->no_mmap;
+    ggml_context *                                      meta = nullptr;
+    std::unique_ptr<gguf_context, decltype(&gguf_free)> gguf_data(
+        gguf_init_from_file(loader.path().c_str(), { true, &meta }), gguf_free);
+    std::unique_ptr<ggml_context, decltype(&ggml_free)> all(meta, ggml_free);
+    if (!gguf_data || !all) {
         return TRANSCRIBE_ERR_GGUF;
     }
+    if (m->caps.max_timestamp_kind == TRANSCRIBE_TIMESTAMPS_WORD) {
+        TimestampWeights check;
+        if (const auto st = build_timestamp_weights(meta, m->hparams, check); st != TRANSCRIBE_OK) {
+            return st;
+        }
+    }
+    m->ctx_meta = select_weights(meta, false);
     if (const auto st = build_weights(m->ctx_meta, m->hparams, m->weights); st != TRANSCRIBE_OK) {
-        gguf_free(gguf_data);
         return st;
     }
     const transcribe_backend_request req = (params != nullptr) ? params->backend : TRANSCRIBE_BACKEND_AUTO;
     if (const auto st = load_common::init_backends(req, (params != nullptr) ? params->device : nullptr, kTag, m->plan);
         st != TRANSCRIBE_OK) {
-        gguf_free(gguf_data);
         return st;
     }
-    m->backend         = ggml_backend_name(m->plan.primary);
-    m->primary_backend = m->plan.primary;
-    const char * adapter = (params != nullptr) ? params->adapter_path : nullptr;
+    m->backend                           = ggml_backend_name(m->plan.primary);
+    m->primary_backend                   = m->plan.primary;
+    const char *                 adapter = (params != nullptr) ? params->adapter_path : nullptr;
     transcribe_model_load_params owned_params{};
     if (adapter != nullptr && adapter[0] != '\0') {
         // Merging writes the weights in place: they must live in an owned
@@ -455,13 +566,42 @@ transcribe_status load_weights(Loader & loader, const transcribe_model_load_para
         owned_params.no_mmap = true;
         params               = &owned_params;
     }
-    if (const auto st =
-            load_common::load_weights(loader.path(), gguf_data, m->ctx_meta, m->plan, params, kTag, m->weight_storage);
+    int resident = m->hparams.enc_n_layers;
+    if (const char * value = std::getenv("TRANSCRIBE_COHERE_V2_RESIDENT_BLOCKS"); value && *value) {
+        const auto end    = value + std::strlen(value);
+        const auto result = std::from_chars(value, end, resident);
+        if (result.ec != std::errc{} || result.ptr != end || resident < 0) {
+            log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: expected a nonnegative resident block count", kTag);
+            return TRANSCRIBE_ERR_INVALID_ARG;
+        }
+    }
+    if (resident < m->hparams.enc_n_layers) {
+        if ((adapter && *adapter) ||
+            (m->plan.primary_kind != BackendKind::Vulkan && m->plan.primary_kind != BackendKind::Cpu)) {
+            log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: paging requires Vulkan or CPU and no adapter", kTag);
+            return TRANSCRIBE_ERR_INVALID_ARG;
+        }
+        m->pages              = std::make_unique<EncoderPages>();
+        m->pages->resident    = resident;
+        m->pages->promote     = promotes_weights(*m);
+        // Nano did not recover enough transfer time to justify holding extra states.
+        m->pages->group_limit = m->hparams.enc_n_layers == 24 ? 1 : 4;
+        if (const char * value = std::getenv("TRANSCRIBE_COHERE_V2_PAGE_GROUP"); value && *value) {
+            const auto end    = value + std::strlen(value);
+            auto &     limit  = m->pages->group_limit;
+            const auto result = std::from_chars(value, end, limit);
+            if (result.ec != std::errc{} || result.ptr != end || limit < 1 || limit > 16) {
+                log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: expected a paging group size from 1 to 16", kTag);
+                return TRANSCRIBE_ERR_INVALID_ARG;
+            }
+        }
+    }
+    if (const auto st = m->pages ? m->pages->load(*m, loader.path(), gguf_data.get()) :
+                                   load_common::load_weights(loader.path(), gguf_data.get(), m->ctx_meta, m->plan,
+                                                             params, kTag, m->weight_storage);
         st != TRANSCRIBE_OK) {
-        gguf_free(gguf_data);
         return st;
     }
-    gguf_free(gguf_data);
     if (adapter != nullptr && adapter[0] != '\0') {
         if (const auto st = merge_dora_adapter(m->weights, adapter, loader.path()); st != TRANSCRIBE_OK) {
             return st;
@@ -503,7 +643,61 @@ transcribe_status init_context(transcribe_model *                model,
 // Per-run configuration
 // ---------------------------------------------------------------------------
 
+bool load_draft(CohereV2Model & model, const char * path) {
+    if (model.draft_ctx) {
+        return model.draft_path == path;
+    }
+    ggml_context *                                      meta = nullptr;
+    std::unique_ptr<gguf_context, decltype(&gguf_free)> file(gguf_init_from_file(path, { true, &meta }), gguf_free);
+    std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx(meta, ggml_free);
+    if (!file || !meta || gguf_get_n_tensors(file.get()) != 35) {
+        return false;
+    }
+    auto valid = [&](const std::string & name, int width, int rows = 1, bool quant = false) {
+        auto * t = ggml_get_tensor(meta, name.c_str());
+        return t && t->ne[0] == width && ggml_nrows(t) == rows &&
+               (quant ? t->type == GGML_TYPE_Q8_0 && t->ne[1] == rows : t->type == GGML_TYPE_F32);
+    };
+    auto linear = [&](const std::string & key, int in, int out) {
+        return valid(key + ".weight", in, out, true) && valid(key + ".bias", out);
+    };
+    if (!linear("in_proj", model.hparams.enc_d_model, 768) || !linear("up", 768, 1536) ||
+        !linear("classifier", 768, 16385) || !valid("out_norm.weight", 768)) {
+        return false;
+    }
+    for (const std::string p : { "pre_blocks.0.", "pre_blocks.1.", "blocks.0.", "blocks.1." }) {
+        if (!valid(p + "norm1.weight", 768) || !valid(p + "dwconv.weight", 7, 768) || !valid(p + "dwconv.bias", 768) ||
+            !linear(p + "pw1", 768, 1536) || !linear(p + "pw2", 768, 768)) {
+            return false;
+        }
+    }
+    auto * buffer = ggml_backend_alloc_ctx_tensors(meta, model.plan.primary);
+    if (!buffer) {
+        return false;
+    }
+    std::unique_ptr<ggml_backend_buffer, decltype(&safe_buffer_free)> owner(buffer, safe_buffer_free);
+    std::ifstream                                                     input(path, std::ios::binary);
+    std::vector<char>                                                 chunk(1024 * 1024);
+    for (int i = 0; i < 35; ++i) {
+        auto * tensor = ggml_get_tensor(meta, gguf_get_tensor_name(file.get(), i));
+        input.seekg(gguf_get_data_offset(file.get()) + gguf_get_tensor_offset(file.get(), i));
+        for (size_t offset = 0; offset < ggml_nbytes(tensor); offset += chunk.size()) {
+            const size_t size = std::min(chunk.size(), ggml_nbytes(tensor) - offset);
+            if (!input.read(chunk.data(), size)) {
+                return false;
+            }
+            ggml_backend_tensor_set(tensor, chunk.data(), offset, size);
+        }
+    }
+    model.draft_path   = path;
+    model.draft_buffer = owner.release();
+    model.draft_ctx    = ctx.release();
+    return true;
+}
+
 struct RunConfig {
+    bool                      draft       = false;
+    bool                      token_probs = true;
     std::vector<int32_t>      prompt;
     std::string               language;  // a code, or "auto"
     transcribe_timestamp_kind ts_kind = TRANSCRIBE_TIMESTAMPS_WORD;
@@ -534,11 +728,29 @@ DumpLevel resolve_dump_level() {
     return DumpLevel::None;
 }
 
+bool accepts_ext_kind(const transcribe_model *, transcribe_ext_slot slot, uint32_t kind) {
+    return slot == TRANSCRIBE_EXT_SLOT_RUN && kind == TRANSCRIBE_EXT_KIND_COHERE_V2_RUN;
+}
+
+transcribe_status run_validate(const transcribe_session *, const transcribe_run_params * params) {
+    return transcribe_ext_check(params ? params->family : nullptr, TRANSCRIBE_EXT_KIND_COHERE_V2_RUN,
+                                sizeof(transcribe_cohere_v2_run_ext));
+}
+
+bool decoder_flash(const CohereV2Model * m, ggml_type kv_type);
+
 transcribe_status make_run_config(CohereV2Session *             s,
                                   CohereV2Model *               m,
                                   const transcribe_run_params * params,
                                   RunConfig &                   rc) {
     const HParams & hp = m->hparams;
+
+    if (const auto st = run_validate(s, params); st != TRANSCRIBE_OK) {
+        return st;
+    }
+    if (params && params->family) {
+        rc.token_probs = !reinterpret_cast<const transcribe_cohere_v2_run_ext *>(params->family)->disable_token_probs;
+    }
 
     // Prompt: prefix + style + language (P apply_transcription_request).
     rc.prompt = hp.prompt_prefix_ids;
@@ -584,11 +796,24 @@ transcribe_status make_run_config(CohereV2Session *             s,
         rc.prompt.push_back(lang_id);
     }
 
-    // AUTO resolves to the finest supported kind (WORD).
+    // Piece spans are available without running the word alignment heads.
     const transcribe_timestamp_kind req = params != nullptr ? params->timestamps : TRANSCRIBE_TIMESTAMPS_AUTO;
-    rc.ts_kind =
-        (req == TRANSCRIBE_TIMESTAMPS_AUTO || req == TRANSCRIBE_TIMESTAMPS_TOKEN) ? TRANSCRIBE_TIMESTAMPS_WORD : req;
-    rc.dump = resolve_dump_level();
+    rc.ts_kind                          = req == TRANSCRIBE_TIMESTAMPS_AUTO ? TRANSCRIBE_TIMESTAMPS_SEGMENT : req;
+    if (req == TRANSCRIBE_TIMESTAMPS_TOKEN) {
+        rc.ts_kind = TRANSCRIBE_TIMESTAMPS_WORD;
+    }
+    rc.dump           = resolve_dump_level();
+    const char * path = std::getenv("TRANSCRIBE_COHERE_V2_DRAFT");
+    rc.draft          = path && *path && style == "verbatim" && rc.language == "en" && !rc.want_words() &&
+                        rc.dump == DumpLevel::None && m->plan.primary_kind == transcribe::BackendKind::Vulkan;
+
+    if (path && *path && (!rc.draft || !load_draft(*m, path))) {
+        log_msg(TRANSCRIBE_LOG_LEVEL_WARN,
+                "%s: draft unavailable, using normal decoding. Requires an English verbatim head made for this model "
+                "and Vulkan, without word timestamps or dumps",
+                kTag);
+        rc.draft = false;
+    }
 
     // Sequence cap: generation_config.max_length (prompt included); the
     // session n_ctx knob may only lower it.
@@ -601,7 +826,11 @@ transcribe_status make_run_config(CohereV2Session *             s,
                 rc.prompt.size());
         return TRANSCRIBE_ERR_INVALID_ARG;
     }
-    rc.kv_type = (s->kv_type == TRANSCRIBE_KV_TYPE_F16) ? GGML_TYPE_F16 : GGML_TYPE_F32;
+    // Auto halves the decoder caches when the weights are quantized anyway and
+    // decoder flash attention reads F16 directly.
+    const bool f16 = s->kv_type == TRANSCRIBE_KV_TYPE_F16 ||
+                     (s->kv_type == TRANSCRIBE_KV_TYPE_AUTO && m->quantized_weights && decoder_flash(m, GGML_TYPE_F16));
+    rc.kv_type     = f16 ? GGML_TYPE_F16 : GGML_TYPE_F32;
     return TRANSCRIBE_OK;
 }
 
@@ -651,10 +880,23 @@ transcribe_status new_compute_ctx(CohereV2Session * s, size_t n_tensors, size_t 
     return s->compute_ctx != nullptr ? TRANSCRIBE_OK : TRANSCRIBE_ERR_OOM;
 }
 
-transcribe_status ensure_sched(CohereV2Session * s, CohereV2Model * m) {
+size_t scheduler_capacity(const CohereV2Model * m, size_t streams) {
+    const auto & hp      = m->hparams;
+    const auto   encoder = m->pages ? m->pages->graph_capacity(hp) : encoder_graph_capacity(hp);
+    const size_t steps   = streams > 1 ? streams : static_cast<size_t>(decode_unroll(m));
+    const auto   decoder = std::min<size_t>(32768, 1024 + 80 * static_cast<size_t>(hp.dec_n_layers) * steps);
+    return std::max(encoder, decoder);
+}
+
+transcribe_status ensure_sched(CohereV2Session * s, CohereV2Model * m, size_t streams = 1) {
+    const size_t capacity = scheduler_capacity(m, streams);
+    if (s->sched && s->scheduler_capacity < capacity) {
+        safe_sched_free(std::exchange(s->sched, nullptr));
+    }
     if (s->sched == nullptr) {
+        s->scheduler_capacity = capacity;
         s->sched = ggml_backend_sched_new(m->plan.scheduler_list.data(), nullptr,
-                                          static_cast<int>(m->plan.scheduler_list.size()), 32768, false, true);
+                                          static_cast<int>(m->plan.scheduler_list.size()), capacity, false, true);
         if (s->sched == nullptr) {
             log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: ggml_backend_sched_new failed", kTag);
             return TRANSCRIBE_ERR_BACKEND;
@@ -664,14 +906,21 @@ transcribe_status ensure_sched(CohereV2Session * s, CohereV2Model * m) {
     return TRANSCRIBE_OK;
 }
 
-transcribe_status alloc_and_compute(CohereV2Session *             s,
-                                    ggml_cgraph *                 g,
-                                    const std::function<void()> & fill,
-                                    const char *                  what) {
+transcribe_status alloc_and_compute(CohereV2Session *                s,
+                                    ggml_cgraph *                    g,
+                                    const std::function<void()> &    fill,
+                                    const char *                     what,
+                                    std::future<transcribe_status> * input = nullptr) {
     ggml_backend_sched_reset(s->sched);
     if (!TRANSCRIBE_ALLOC_SCHED_GRAPH(s->sched, g, kTag)) {
         log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: %s graph allocation failed (out of memory)", kTag, what);
         return TRANSCRIBE_ERR_OOM;
+    }
+    if (input && input->valid()) {
+        if (const auto st = input->get(); st != TRANSCRIBE_OK) {
+            log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: %s input failed (%s)", kTag, what, transcribe_status_string(st));
+            return st;
+        }
     }
     fill();
     if (const ggml_status gs = ggml_backend_sched_graph_compute(s->sched, g); gs != GGML_STATUS_SUCCESS) {
@@ -692,23 +941,98 @@ void dump_list(const std::vector<std::pair<std::string, ggml_tensor *>> & dumps)
 // ---------------------------------------------------------------------------
 
 struct Encoded {
-    int                n_mel_valid = 0;  // L
-    int                T_full      = 0;
-    int                T_valid     = 0;
-    std::vector<float> enc_dec;  // [T_valid, D] row-major
-    std::vector<float> ctc;      // [T_full, n_classes] (heads)
-    std::vector<float> wbh;      // [L, 2] (heads)
-    int64_t            mel_us = 0;
-    int64_t            enc_us = 0;
+    std::vector<int32_t> draft;
+    int                  n_mel_valid = 0;  // L
+    int                  T_full      = 0;
+    int                  T_valid     = 0;
+    std::vector<float>   enc_dec;  // [T_valid, D] row-major
+    std::vector<float>   ctc;      // [T_full, n_classes] (heads)
+    std::vector<float>   wbh;      // [L, 2] (heads)
+    int64_t              mel_us = 0;
+    int64_t              enc_us = 0;
+};
+
+void read_outputs(const EncoderGraph & eg, const HParams & hp, bool heads, Encoded & out) {
+    const int D = hp.dec_d_model;
+    out.enc_dec.resize(static_cast<size_t>(D) * out.T_valid);
+    ggml_backend_tensor_get(eg.enc_dec_out, out.enc_dec.data(), 0, out.enc_dec.size() * sizeof(float));
+    out.draft.clear();
+    int previous = -1;
+    for (auto * tile : eg.draft_ids) {
+        std::vector<int32_t> ids(ggml_nelements(tile));
+        ggml_backend_tensor_get(tile, ids.data(), 0, ids.size() * sizeof(int32_t));
+        for (int id : ids) {
+            if (id != previous && id != 16384 && id != hp.eos_id) {
+                out.draft.push_back(id);
+            }
+            previous = id;
+        }
+    }
+    if (heads) {
+        out.ctc.resize(static_cast<size_t>(hp.ctc_n_classes) * out.T_full);
+        ggml_backend_tensor_get(eg.ctc_logits, out.ctc.data(), 0, out.ctc.size() * sizeof(float));
+        out.wbh.resize(static_cast<size_t>(2) * out.n_mel_valid);
+        ggml_backend_tensor_get(eg.wbh_logits, out.wbh.data(), 0, out.wbh.size() * sizeof(float));
+    } else {
+        out.ctc.clear();
+        out.wbh.clear();
+    }
+}
+
+struct GroupPiece {
+    EncoderGraph                    graph;
+    std::vector<float>              mel;
+    Encoded                         output;
+    std::vector<std::vector<float>> states;
+};
+
+transcribe_status extract_mel(CohereV2Model * m, const float * pcm, size_t count, std::vector<float> & buf) {
+    int bins = 0, frames = 0;
+    if (auto st = m->mel->compute(pcm, count, buf, bins, frames); st != TRANSCRIBE_OK) {
+        return st;
+    }
+    const auto & hp    = m->hparams;
+    const int    valid = static_cast<int>(count / hp.fe_hop_length);
+    return bins == hp.n_mels && frames == m->mel->n_frames_for(count) && frames == valid + 1 ? TRANSCRIBE_OK :
+                                                                                               TRANSCRIBE_ERR_BACKEND;
+}
+
+struct MelLookahead {
+    const float *                  pcm;
+    const std::vector<ChunkSpan> & spans;
+    size_t                         next = 0;
+    std::vector<float>             buffer;
+    // Destroy first so early returns join the worker before releasing its buffer.
+    std::future<transcribe_status> pending;
+
+    void start(CohereV2Model * m) {
+        if (next >= spans.size()) {
+            return;
+        }
+        const auto   span  = spans[next];
+        const size_t count = span.end - span.start;
+        if (count < size_t(2 * m->hparams.fe_hop_length)) {
+            return;
+        }
+        try {
+            pending = std::async(std::launch::async,
+                                 [this, m, span, count] { return extract_mel(m, pcm + span.start, count, buffer); });
+        } catch (const std::system_error &) {
+            // The next piece can still compute its own mel.
+        }
+    }
 };
 
 struct EncodeOptions {
-    bool         heads         = false;
-    DumpLevel    dump          = DumpLevel::None;
-    bool         long_form     = false;
+    MelLookahead * ahead         = nullptr;
+    bool           draft         = false;
+    GroupPiece *   group         = nullptr;
+    bool           heads         = false;
+    DumpLevel      dump          = DumpLevel::None;
+    bool           long_form     = false;
     // Batch parity dumps: "" = single path (dec.enc_out, wbh.logits),
     // ".b<i>" = batched utterance i; nullptr = none.
-    const char * parity_suffix = nullptr;
+    const char *   parity_suffix = nullptr;
 };
 
 transcribe_status encode_piece(CohereV2Session *     s,
@@ -725,18 +1049,44 @@ transcribe_status encode_piece(CohereV2Session *     s,
                 2 * hp.fe_hop_length);
         return TRANSCRIBE_ERR_INVALID_ARG;
     }
-    const int64_t t_mel0 = ggml_time_us();
-    int           n_mels = 0, T_mel = 0;
-    if (const auto st = m->mel->compute(pcm, n_samples, s->mel_buf, n_mels, T_mel); st != TRANSCRIBE_OK) {
-        log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: mel frontend failed (%s)", kTag, transcribe_status_string(st));
+    out.n_mel_valid       = static_cast<int>(n_samples / static_cast<size_t>(hp.fe_hop_length));
+    const int T_mel       = m->mel->n_frames_for(n_samples);
+    int64_t   mel_end     = 0;
+    auto      compute_mel = [&]() {
+        const int64_t start = ggml_time_us();
+        const auto    st    = extract_mel(m, pcm, n_samples, s->mel_buf);
+        mel_end             = ggml_time_us();
+        out.mel_us          = mel_end - start;
         return st;
+    };
+    // Graph shapes depend on the sample count alone. Join before the first
+    // upload, while the scheduler and backend stay on the calling thread.
+    std::future<transcribe_status> pending;
+#ifndef TRANSCRIBE_ENABLE_VALIDATION_HOOKS
+    const bool prefetched = opt.ahead && opt.ahead->pending.valid();
+    if (prefetched) {
+        const auto start = ggml_time_us();
+        if (auto st = opt.ahead->pending.get(); st != TRANSCRIBE_OK) {
+            return st;
+        }
+        opt.ahead->buffer.swap(s->mel_buf);
+        out.mel_us = ggml_time_us() - start;
+    } else if (m->plan.primary_kind == transcribe::BackendKind::Vulkan && !m->pages && !opt.group &&
+               opt.dump == DumpLevel::None && n_samples >= static_cast<size_t>(hp.fe_sample_rate)) {
+        try {
+            pending = std::async(std::launch::async, compute_mel);
+        } catch (const std::system_error &) {
+            // Thread creation failed. Use the synchronous path below.
+        }
     }
-    out.mel_us      = ggml_time_us() - t_mel0;
-    out.n_mel_valid = static_cast<int>(n_samples / static_cast<size_t>(hp.fe_hop_length));
-    if (n_mels != hp.n_mels || T_mel != out.n_mel_valid + 1) {
-        log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: unexpected mel shape [%d, %d] for %zu samples", kTag, n_mels, T_mel,
-                n_samples);
-        return TRANSCRIBE_ERR_BACKEND;
+#else
+    constexpr bool prefetched = false;
+#endif
+    if (!prefetched && !pending.valid()) {
+        if (const auto st = compute_mel(); st != TRANSCRIBE_OK) {
+            log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: mel frontend failed (%s)", kTag, transcribe_status_string(st));
+            return st;
+        }
     }
 #ifdef TRANSCRIBE_ENABLE_VALIDATION_HOOKS
     // Validation hook (compiled in only with -DTRANSCRIBE_ENABLE_VALIDATION_HOOKS):
@@ -770,23 +1120,39 @@ transcribe_status encode_piece(CohereV2Session *     s,
                                          shape, 2, kTag);
     }
 
-    if (const auto st = new_compute_ctx(s, 65536, 32768); st != TRANSCRIBE_OK) {
-        return st;
+    if (!opt.group) {
+        if (const auto st = new_compute_ctx(s, 2 * encoder_graph_capacity(hp), encoder_graph_capacity(hp));
+            st != TRANSCRIBE_OK) {
+            return st;
+        }
     }
     EncoderConfig cfg;
+    if (m->pages) {
+        cfg.first_paged = m->pages->resident;
+    }
+    cfg.group        = opt.group != nullptr;
     cfg.n_mel_frames = T_mel;
     cfg.n_mel_valid  = out.n_mel_valid;
-    cfg.heads        = opt.heads;
-    cfg.dump_level   = opt.dump;
-    cfg.long_form    = opt.long_form;
+    if (opt.heads) {
+        if (const auto st = ensure_timestamp_heads(*m); st != TRANSCRIBE_OK) {
+            return st;
+        }
+    }
+    if (opt.draft) {
+        cfg.draft = m->draft_ctx;
+    }
+    cfg.heads      = opt.heads;
+    cfg.dump_level = opt.dump;
+    cfg.long_form  = opt.long_form;
     {
         using transcribe::BackendKind;
         const BackendKind k = m->plan.primary_kind;
         cfg.metal           = (k == BackendKind::Metal);
+        cfg.vulkan          = (k == BackendKind::Vulkan);
         cfg.gpu = cfg.metal || k == BackendKind::Vulkan || k == BackendKind::Cuda || k == BackendKind::Rocm ||
                   k == BackendKind::Sycl || k == BackendKind::OtherGpu;
     }
-    cfg.dw_direct   = cfg.gpu || m->quantized_weights;
+    cfg.dw_direct = cfg.gpu || m->quantized_weights;
     {
         // On by default on GPUs; TRANSCRIBE_COHERE_V2_ENC_ROPE_EXT=0 keeps the
         // table form.
@@ -811,34 +1177,48 @@ transcribe_status encode_piece(CohereV2Session *     s,
     if (const auto st = ensure_sched(s, m); st != TRANSCRIBE_OK) {
         return st;
     }
-    std::vector<float> cos_tab, sin_tab;
-    const bool         dump_rope = !opt.long_form && opt.dump >= DumpLevel::Full;
-    const int64_t      t_enc0    = ggml_time_us();
+    if (opt.group) {
+        opt.group->graph = std::move(eg);
+        opt.group->mel.swap(s->mel_buf);
+        return TRANSCRIBE_OK;
+    }
+    std::vector<float>     cos_tab, sin_tab;
+    const bool             dump_rope = !opt.long_form && opt.dump >= DumpLevel::Full;
+    const int64_t          t_enc0    = ggml_time_us();
+    std::optional<PageRun> paging;
+    if (m->pages) {
+        paging.emplace(*m->pages, s->sched, eg.page_inputs);
+    }
     if (const auto st = alloc_and_compute(
             s, eg.graph,
             [&]() {
                 ggml_backend_tensor_set(eg.mel_in, s->mel_buf.data(), 0, s->mel_buf.size() * sizeof(float));
+                if (opt.ahead) {
+                    opt.ahead->start(m);
+                }
                 fill_encoder_inputs(eg, hp, dump_rope ? &cos_tab : nullptr, dump_rope ? &sin_tab : nullptr);
             },
-            "encoder");
+            "encoder", &pending);
         st != TRANSCRIBE_OK) {
         return st;
     }
-    out.enc_us = ggml_time_us() - t_enc0;
-
-    const int D = hp.dec_d_model;
-    out.enc_dec.resize(static_cast<size_t>(D) * out.T_valid);
-    ggml_backend_tensor_get(eg.enc_dec_out, out.enc_dec.data(), 0, out.enc_dec.size() * sizeof(float));
-    if (opt.heads) {
-        out.ctc.resize(static_cast<size_t>(hp.ctc_n_classes) * out.T_full);
-        ggml_backend_tensor_get(eg.ctc_logits, out.ctc.data(), 0, out.ctc.size() * sizeof(float));
-        out.wbh.resize(static_cast<size_t>(2) * out.n_mel_valid);
-        ggml_backend_tensor_get(eg.wbh_logits, out.wbh.data(), 0, out.wbh.size() * sizeof(float));
-    } else {
-        out.ctc.clear();
-        out.wbh.clear();
+    // Exclude the portion already counted in mel_us when the two stages overlap.
+    out.enc_us = ggml_time_us() - t_enc0 - std::clamp<int64_t>(mel_end - t_enc0, 0, out.mel_us);
+    if (paging) {
+        if (paging->status != TRANSCRIBE_OK) {
+            return paging->status;
+        }
+        if (paging->next != m->pages->offsets.size()) {
+            log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: missing encoder paging boundary", kTag);
+            return TRANSCRIBE_ERR_BACKEND;
+        }
+        log_msg(TRANSCRIBE_LOG_LEVEL_INFO, "%s: paged %zu blocks, waited %lld us of %lld us", kTag, paging->next,
+                (long long) paging->wait_us, (long long) out.enc_us);
+        paging.reset();
     }
 
+    const int D = hp.dec_d_model;
+    read_outputs(eg, hp, opt.heads, out);
     if (dump_rope) {
         const long long shape[2] = { out.T_full, hp.enc_head_dim };
         transcribe::debug::dump_host_f32("enc.rope.cos", cos_tab.data(), static_cast<long long>(cos_tab.size()), shape,
@@ -866,18 +1246,104 @@ transcribe_status encode_piece(CohereV2Session *     s,
 // ---------------------------------------------------------------------------
 
 struct StreamOut {
+    std::vector<float>   logprobs;
     std::vector<int32_t> generated;  // without eos
     bool                 eos       = false;
     bool                 truncated = false;
 };
 
-struct DecodeRequest {
-    const std::vector<int32_t> * prompt    = nullptr;
-    int                          cap       = 0;
-    ggml_type                    kv_type   = GGML_TYPE_F32;
-    DumpLevel                    dump      = DumpLevel::None;  // single stream only
-    bool                         long_form = false;
+// Pinned memory lets the GPU queue all IDs and log probabilities for an
+// unrolled graph before synchronizing. Other backends use ordinary reads.
+struct StepReadback {
+    ggml_backend_t                                                                backend;
+    std::unique_ptr<ggml_backend_buffer, decltype(&transcribe::safe_buffer_free)> buffer{
+        nullptr, transcribe::safe_buffer_free
+    };
+    std::vector<int32_t> host_ids;
+    std::vector<float>   host_logprobs;
+    int32_t *            ids      = nullptr;
+    float *              logprobs = nullptr;
+
+    StepReadback(ggml_backend_t primary, int batch, int unroll, bool probs, bool gpu) : backend(primary) {
+        const size_t count = static_cast<size_t>(batch) * unroll;
+        if (probs && gpu) {
+            if (auto * type = ggml_backend_dev_host_buffer_type(ggml_backend_get_device(primary))) {
+                buffer.reset(ggml_backend_buft_alloc_buffer(type, count * (sizeof(int32_t) + sizeof(float))));
+            }
+        }
+        if (buffer) {
+            ids      = static_cast<int32_t *>(ggml_backend_buffer_get_base(buffer.get()));
+            logprobs = reinterpret_cast<float *>(ids + count);
+        } else {
+            host_ids.resize(count);
+            ids = host_ids.data();
+            if (probs) {
+                host_logprobs.resize(count);
+                logprobs = host_logprobs.data();
+            }
+        }
+    }
+
+    void fetch(ggml_backend_sched_t sched, const DecodeGraph & dg, int batch) {
+        bool queued = false;
+        auto get    = [&](ggml_tensor * tensor, void * dst, size_t bytes) {
+            if (buffer && ggml_backend_sched_get_tensor_backend(sched, tensor) == backend) {
+                ggml_backend_tensor_get_async(backend, tensor, dst, 0, bytes);
+                queued = true;
+            } else {
+                ggml_backend_tensor_get(tensor, dst, 0, bytes);
+            }
+        };
+        for (size_t j = 0; j < dg.step_argmax.size(); ++j) {
+            get(dg.step_argmax[j], ids + j * batch, batch * sizeof(int32_t));
+            if (logprobs) {
+                get(dg.step_logprobs[j], logprobs + j * batch, batch * sizeof(float));
+            }
+        }
+        if (queued) {
+            ggml_backend_synchronize(backend);
+        }
+    }
 };
+
+struct DecodeRequest {
+    bool                         token_probs = true;
+    const std::vector<int32_t> * prompt      = nullptr;
+    int                          cap         = 0;
+    ggml_type                    kv_type     = GGML_TYPE_F32;
+    DumpLevel                    dump        = DumpLevel::None;  // single stream only
+    bool                         long_form   = false;
+};
+
+// On by default on Vulkan; TRANSCRIBE_COHERE_V2_DEC_FA=0 or TRANSCRIBE_NO_FLASH
+// keeps the explicit softmax form, as do devices without the flash kernel.
+bool decoder_flash(const CohereV2Model * m, ggml_type kv_type) {
+    if (m->plan.primary_kind != transcribe::BackendKind::Vulkan) {
+        return false;
+    }
+    const char * flag    = std::getenv("TRANSCRIBE_COHERE_V2_DEC_FA");
+    bool         encoder = false;
+    bool         decoder = !(flag != nullptr && flag[0] == '0');
+    transcribe::flash::apply_env_overrides(encoder, decoder);
+    if (!decoder) {
+        return false;
+    }
+    ggml_init_params ip{};
+    ip.mem_size        = 8 * ggml_tensor_overhead();
+    ip.no_alloc        = true;
+    ggml_context * ctx = ggml_init(ip);
+    if (ctx == nullptr) {
+        return false;
+    }
+    const int64_t hd   = m->hparams.dec_head_dim;
+    ggml_tensor * q    = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, hd, 1, m->hparams.dec_n_heads);
+    ggml_tensor * k    = ggml_new_tensor_3d(ctx, kv_type, hd, 32, m->hparams.dec_n_kv_heads);
+    ggml_tensor * v    = ggml_new_tensor_3d(ctx, kv_type, hd, 32, m->hparams.dec_n_kv_heads);
+    ggml_tensor * mask = ggml_new_tensor_2d(ctx, GGML_TYPE_F16, 32, 1);
+    const bool    ok   = ggml_backend_supports_op(m->plan.primary, ggml_flash_attn_ext(ctx, q, k, v, mask, 1.0f, 0, 0));
+    ggml_free(ctx);
+    return ok;
+}
 
 KvCache * ensure_cache(CohereV2Session * s, CohereV2Model * m, size_t idx, int n_ctx, int T, ggml_type type) {
     if (s->caches.size() <= idx) {
@@ -887,8 +1353,9 @@ KvCache * ensure_cache(CohereV2Session * s, CohereV2Model * m, size_t idx, int n
     if (!c) {
         c = std::make_unique<KvCache>();
     }
-    if (c->buffer == nullptr || c->n_ctx != n_ctx || c->T != T || c->type != type) {
-        if (!c->init(m->plan.primary, m->hparams, n_ctx, T, type)) {
+    const bool flash = decoder_flash(m, type);
+    if (c->buffer == nullptr || c->flash != flash || c->n_ctx != n_ctx || c->T != T || c->type != type) {
+        if (!c->init(m->plan.primary, m->hparams, n_ctx, T, type, flash)) {
             return nullptr;
         }
     }
@@ -916,7 +1383,7 @@ transcribe_status decode_streams(CohereV2Session *                    s,
     const bool                   single = (B == 1);
     outs.assign(B, StreamOut{});
 
-    if (const auto st = ensure_sched(s, m); st != TRANSCRIBE_OK) {
+    if (const auto st = ensure_sched(s, m, encs.size()); st != TRANSCRIBE_OK) {
         return st;
     }
     std::vector<DecStream> streams(B);
@@ -953,51 +1420,231 @@ transcribe_status decode_streams(CohereV2Session *                    s,
         return sgemm_split && n_tok < kSgemmMinRows && n_streams > 1;
     };
 
-    // ---- prefill (step 0) ----
-    std::vector<int32_t> next(B, 0);
-    {
-        DecodeOptions opt;
-        opt.n_tok         = P;
-        opt.force_vec_dot = force_for(P, B);
-        opt.dumps_decoder = single && !req.long_form && req.dump >= DumpLevel::Decoder;
-        opt.dumps_full    = single && !req.long_form && req.dump >= DumpLevel::Full;
-        if (const auto st = new_compute_ctx(s, 65536, 16384); st != TRANSCRIBE_OK) {
-            return st;
+    const auto &     draft  = encs.front()->draft;
+    constexpr int    window = 24;
+    constexpr float  guard  = 0.05f;
+    const bool       verify = single && !draft.empty() && P + window < req.cap;
+    std::vector<int> active;
+    if (verify) {
+        auto &    stream = streams.front();
+        auto &    output = outs.front();
+        int       cursor = 0, misses = 0, passes = 0;
+        const int length      = static_cast<int>(draft.size());
+        auto      punctuation = [&](int id) {
+            const auto & word = m->text.token(id);
+            return !word.empty() && word.find_first_not_of(" .,!?;:-\"'()[]") == std::string::npos;
+        };
+        auto advance = [&](int accepted, int proposed, int last) {
+            cursor += accepted;
+            misses           = accepted == proposed || accepted ? 0 : misses + 1;
+            const auto & ids = output.generated;
+            if (accepted < proposed && ids.size() >= 2) {
+                int best = -1;
+                for (int j = std::max(0, cursor - (misses >= 2 ? 16 : 6));
+                     j < std::min(length - 1, cursor + (misses >= 2 ? 32 : 16)); ++j) {
+                    if (draft[j] == ids[ids.size() - 2] && draft[j + 1] == last &&
+                        (best < 0 || std::abs(j + 2 - cursor) < std::abs(best - cursor))) {
+                        best = j + 2;
+                    }
+                }
+                if (best >= 0) {
+                    cursor = best;
+                    misses = 0;
+                    return;
+                }
+            }
+            if (cursor >= length) {
+                return;
+            }
+            for (int j = cursor + (accepted < proposed); j < std::min(length, cursor + (misses >= 2 ? 13 : 7)); ++j) {
+                if (draft[j] == last) {
+                    cursor = j + 1;
+                    return;
+                }
+            }
+            if (misses) {
+                for (int j = cursor - 1; j >= std::max(0, cursor - 4); --j) {
+                    if (draft[j] == last) {
+                        cursor = j + 1;
+                        return;
+                    }
+                }
+            }
+            if (!punctuation(last) || (accepted < proposed && punctuation(draft[cursor]))) {
+                ++cursor;
+            }
+        };
+        DecodeGraph        graph;
+        const float        safe_logprob = -std::log1p(std::exp(-guard)) + 1e-5f;
+        std::vector<float> logits;
+        while (cursor < length && misses < 2 && !output.eos && !output.truncated) {
+            if (s->poll_abort()) {
+                return TRANSCRIBE_ERR_ABORTED;
+            }
+            const bool first  = passes == 0;
+            const int  prefix = first ? P : 1;
+            const int  rows   = prefix + window;
+            if (stream.n_past + rows >= req.cap) {
+                break;
+            }
+            const int            k     = std::min(window, length - cursor);
+            std::vector<int32_t> input = first ? prompt : std::vector<int32_t>{ output.generated.back() };
+            input.insert(input.end(), draft.begin() + cursor, draft.begin() + cursor + k);
+            input.resize(rows, eos);
+            if (passes < 2 || !graph.graph) {
+                if (auto st = new_compute_ctx(s, 65536, 16384); st != TRANSCRIBE_OK) {
+                    return st;
+                }
+                DecodeOptions opt;
+                opt.n_tok       = rows;
+                opt.verify      = true;
+                opt.token_probs = req.token_probs;
+                opt.static_kv   = first ? 0 : req.cap;
+                graph           = build_decode_graph(s->compute_ctx, m->weights, hp, streams, opt);
+                ggml_backend_sched_reset(s->sched);
+                if (!TRANSCRIBE_ALLOC_SCHED_GRAPH(s->sched, graph.graph, kTag)) {
+                    return TRANSCRIBE_ERR_OOM;
+                }
+            }
+            if (first) {
+                fill_decode_inputs(graph, hp, streams, rows, input);
+            } else {
+                fill_static_step_inputs(graph, hp, streams, input);
+            }
+            if (ggml_backend_sched_graph_compute(s->sched, graph.graph) != GGML_STATUS_SUCCESS) {
+                return TRANSCRIBE_ERR_BACKEND;
+            }
+            std::vector<int32_t> ids(rows);
+            std::vector<float>   probs(rows);
+            ggml_backend_tensor_get(graph.argmax, ids.data(), 0, rows * sizeof(int32_t));
+            if (req.token_probs) {
+                ggml_backend_tensor_get(graph.step_logprobs[0], probs.data(), 0, rows * sizeof(float));
+            }
+            const int vocab = graph.logits->ne[0];
+            ++passes;
+            stream.n_past += prefix - 1;
+            for (int a = 0; a <= k; ++a) {
+                const int row      = prefix - 1 + a;
+                int       id       = ids[row];
+                bool      replayed = false;
+                // If the runner-up were within the guard, p(max) could be at most sigmoid(guard).
+                if (!req.token_probs || probs[row] <= safe_logprob) {
+                    logits.resize(vocab);
+                    ggml_backend_tensor_get(graph.logits, logits.data(), size_t(row) * vocab * sizeof(float),
+                                            logits.size() * sizeof(float));
+                    float runner = -INFINITY;
+                    for (int j = 0; j < vocab; ++j) {
+                        if (j != id) {
+                            runner = std::max(runner, logits[j]);
+                        }
+                    }
+                    const float gap = logits[id] - runner;
+                    if (gap <= guard) {
+                        replayed = true;
+                        graph    = {};
+                        if (auto st = new_compute_ctx(s, 65536, 16384); st != TRANSCRIBE_OK) {
+                            return st;
+                        }
+                        DecodeOptions one;
+                        one.n_tok       = 1;
+                        one.token_probs = req.token_probs;
+                        one.static_kv   = req.cap;
+                        int span        = 64;
+                        while (span <= stream.n_past) {
+                            span *= 2;
+                        }
+                        one.static_window = std::min(span, req.cap);
+                        auto retry        = build_decode_graph(s->compute_ctx, m->weights, hp, streams, one);
+                        const std::vector<int32_t> pending{ input[row] };
+                        if (auto st = alloc_and_compute(
+                                s, retry.graph, [&]() { fill_static_step_inputs(retry, hp, streams, pending); },
+                                "draft retry");
+                            st != TRANSCRIBE_OK) {
+                            return st;
+                        }
+                        ggml_backend_tensor_get(retry.argmax, &id, 0, sizeof(id));
+                        if (req.token_probs) {
+                            ggml_backend_tensor_get(retry.step_logprobs.front(), &probs[row], 0, sizeof(float));
+                        }
+                    }
+                }
+                ++stream.n_past;
+                if (id == eos) {
+                    output.eos = true;
+                    break;
+                }
+                output.generated.push_back(id);
+                if (req.token_probs) {
+                    output.logprobs.push_back(probs[row]);
+                }
+                if (replayed || a == k || id != draft[cursor + a]) {
+                    const bool matched = a < k && id == draft[cursor + a];
+                    advance(a, matched ? a : k, id);
+                    break;
+                }
+            }
         }
-        DecodeGraph          dg = build_decode_graph(s->compute_ctx, m->weights, hp, streams, opt);
-        std::vector<int32_t> toks;
-        toks.reserve(static_cast<size_t>(P) * B);
-        for (int b = 0; b < B; ++b) {
-            toks.insert(toks.end(), prompt.begin(), prompt.end());
+        if (!output.eos && !output.generated.empty()) {
+            active.push_back(0);
         }
-        if (const auto st = alloc_and_compute(
-                s, dg.graph, [&]() { fill_decode_inputs(dg, hp, streams, P, toks); }, "prefill");
-            st != TRANSCRIBE_OK) {
-            return st;
-        }
-        dump_list(dg.dumps);
-        if (single && req.long_form && req.dump != DumpLevel::None) {
-            transcribe::debug::dump_tensor("dec.logits_raw", dg.logits, kTag);
-        }
-        std::vector<int32_t> am(static_cast<size_t>(P) * B);
-        ggml_backend_tensor_get(dg.argmax, am.data(), 0, am.size() * sizeof(int32_t));
-        for (int b = 0; b < B; ++b) {
-            next[b]           = am[static_cast<size_t>(b) * P + (P - 1)];
-            streams[b].n_past = P;
+        if (output.generated.empty() && !output.eos) {
+            stream.n_past = 0;
         }
     }
+    if (!verify || (active.empty() && !outs.front().eos)) {
+        // ---- prefill (step 0) ----
+        std::vector<int32_t> next(B, 0);
+        std::vector<float>   logprobs(req.token_probs ? B : 0);
+        {
+            DecodeOptions opt;
+            opt.n_tok         = P;
+            opt.token_probs   = req.token_probs;
+            opt.force_vec_dot = force_for(P, B);
+            opt.dumps_decoder = single && !req.long_form && req.dump >= DumpLevel::Decoder;
+            opt.dumps_full    = single && !req.long_form && req.dump >= DumpLevel::Full;
+            if (const auto st = new_compute_ctx(s, 65536, 16384); st != TRANSCRIBE_OK) {
+                return st;
+            }
+            DecodeGraph          dg = build_decode_graph(s->compute_ctx, m->weights, hp, streams, opt);
+            std::vector<int32_t> toks;
+            toks.reserve(static_cast<size_t>(P) * B);
+            for (int b = 0; b < B; ++b) {
+                toks.insert(toks.end(), prompt.begin(), prompt.end());
+            }
+            if (const auto st = alloc_and_compute(
+                    s, dg.graph, [&]() { fill_decode_inputs(dg, hp, streams, P, toks); }, "prefill");
+                st != TRANSCRIBE_OK) {
+                return st;
+            }
+            dump_list(dg.dumps);
+            if (single && req.long_form && req.dump != DumpLevel::None) {
+                transcribe::debug::dump_tensor("dec.logits_raw", dg.logits, kTag);
+            }
+            std::vector<int32_t> am(static_cast<size_t>(P) * B);
+            if (req.token_probs) {
+                ggml_backend_tensor_get(dg.step_logprobs.front(), logprobs.data(), 0, B * sizeof(float));
+            }
+            ggml_backend_tensor_get(dg.argmax, am.data(), 0, am.size() * sizeof(int32_t));
+            for (int b = 0; b < B; ++b) {
+                next[b]           = am[static_cast<size_t>(b) * P + (P - 1)];
+                streams[b].n_past = P;
+            }
+        }
 
-    // ---- greedy steps ----
-    std::vector<int> active;
-    for (int b = 0; b < B; ++b) {
-        if (next[b] == eos) {
-            outs[b].eos = true;
-        } else {
-            outs[b].generated.push_back(next[b]);
-            if (P + 1 >= req.cap) {
-                outs[b].truncated = true;  // the sequence is full without eos
+        // ---- greedy steps ----
+        for (int b = 0; b < B; ++b) {
+            if (next[b] == eos) {
+                outs[b].eos = true;
             } else {
-                active.push_back(b);
+                outs[b].generated.push_back(next[b]);
+                if (req.token_probs) {
+                    outs[b].logprobs.push_back(logprobs[b]);
+                }
+                if (P + 1 >= req.cap) {
+                    outs[b].truncated = true;  // the sequence is full without eos
+                } else {
+                    active.push_back(b);
+                }
             }
         }
     }
@@ -1013,6 +1660,7 @@ transcribe_status decode_streams(CohereV2Session *                    s,
     // Off for batches (a stopping stream discards the rest of the block for
     // all of them) and when the step-8 logits are dumped.
     const int        unroll       = single && req.dump < DumpLevel::Full ? decode_unroll(m) : 1;
+    StepReadback     readback(m->plan.primary, B, unroll, req.token_probs, static_steps);
     DecodeGraph      sg;
     std::vector<int> sg_active;
     std::vector<int> sg_windows;
@@ -1030,6 +1678,7 @@ transcribe_status decode_streams(CohereV2Session *                    s,
         const int     nb = static_cast<int>(act.size());
         DecodeOptions opt;
         opt.n_tok         = 1;
+        opt.token_probs   = req.token_probs;
         opt.force_vec_dot = force_for(1, nb);
         DecodeGraph dg;
         if (static_steps) {
@@ -1069,7 +1718,7 @@ transcribe_status decode_streams(CohereV2Session *                    s,
                     return TRANSCRIBE_ERR_OOM;
                 }
             }
-            dg = sg;
+            dg                          = sg;
             static const bool step_prof = std::getenv("TRANSCRIBE_EXP_STEP_PROF") != nullptr;
             const auto        tp0       = std::chrono::steady_clock::now();
             fill_static_step_inputs(dg, hp, act, toks);
@@ -1080,11 +1729,13 @@ transcribe_status decode_streams(CohereV2Session *                    s,
                 return TRANSCRIBE_ERR_BACKEND;
             }
             if (step_prof) {
-                const auto tp2 = std::chrono::steady_clock::now();
+                const auto           tp2 = std::chrono::steady_clock::now();
                 std::vector<int32_t> probe(static_cast<size_t>(nb));
                 ggml_backend_tensor_get(dg.step_argmax.back(), probe.data(), 0, probe.size() * sizeof(int32_t));
                 const auto tp3 = std::chrono::steady_clock::now();
-                auto us = [](auto a, auto b) { return std::chrono::duration<double, std::micro>(b - a).count(); };
+                auto       us  = [](auto a, auto b) {
+                    return std::chrono::duration<double, std::micro>(b - a).count();
+                };
                 std::fprintf(stderr, "step-prof: fill %.0f compute %.0f get %.0f us splits %d nodes %d steps %zu\n",
                              us(tp0, tp1), us(tp1, tp2), us(tp2, tp3), ggml_backend_sched_get_n_splits(s->sched),
                              ggml_graph_n_nodes(dg.graph), dg.step_argmax.size());
@@ -1126,12 +1777,12 @@ transcribe_status decode_streams(CohereV2Session *                    s,
         // Consume the steps in order, exactly as separate single steps would.
         // Once a stream stops, the later unrolled steps ran with a stream set
         // the serial loop would not have used: drop them and recompute.
-        std::vector<int32_t> am(static_cast<size_t>(nb));
+        readback.fetch(s->sched, dg, nb);
         for (size_t j = 0; j < dg.step_argmax.size(); ++j) {
             if (j > 0) {
                 ++step;
             }
-            ggml_backend_tensor_get(dg.step_argmax[j], am.data(), 0, am.size() * sizeof(int32_t));
+            const auto *     am = readback.ids + j * nb;
             std::vector<int> still;
             for (int i = 0; i < nb; ++i) {
                 const int b = active[i];
@@ -1142,6 +1793,9 @@ transcribe_status decode_streams(CohereV2Session *                    s,
                     continue;
                 }
                 outs[b].generated.push_back(am[i]);
+                if (req.token_probs) {
+                    outs[b].logprobs.push_back(readback.logprobs[j * nb + i]);
+                }
                 if (cur_len >= req.cap) {
                     outs[b].truncated = true;
                     continue;
@@ -1190,12 +1844,29 @@ transcribe_status decode_streams(CohereV2Session *                    s,
 
 // One decoded piece of audio (the whole input, or one long-form chunk).
 struct PieceResult {
-    std::string              text;   // stripped
-    std::vector<AlignedWord> words;  // frames relative to the piece
-    std::string              align_error;
-    int                      n_mel_valid = 0;
-    bool                     truncated   = false;
+    std::vector<transcribe_session::TokenEntry> tokens;
+    std::string                                 text;   // stripped
+    std::vector<AlignedWord>                    words;  // frames relative to the piece
+    std::string                                 align_error;
+    int                                         n_mel_valid = 0;
+    bool                                        truncated   = false;
 };
+
+void decode_piece(const TextProcessor & text, const StreamOut & stream, PieceResult & piece) {
+    std::vector<std::string> fragments;
+    const auto &             ids = stream.generated;
+    piece.text                   = text.decode(ids.data(), ids.size(), stream.logprobs.empty() ? nullptr : &fragments);
+    for (size_t i = 0; i < stream.logprobs.size(); ++i) {
+        if (text.is_special(ids[i])) {
+            continue;
+        }
+        transcribe_session::TokenEntry token{};
+        token.id   = ids[i];
+        token.p    = std::exp(stream.logprobs[i]);
+        token.text = std::move(fragments[piece.tokens.size()]);
+        piece.tokens.push_back(std::move(token));
+    }
+}
 
 void align_piece(CohereV2Model * m, const RunConfig & rc, const Encoded & e, bool dump, PieceResult & pr) {
     const HParams &      hp = m->hparams;
@@ -1216,6 +1887,38 @@ void align_piece(CohereV2Model * m, const RunConfig & rc, const Encoded & e, boo
         const long long    n = static_cast<long long>(lab.size());
         transcribe::debug::dump_host_f32("ctc.align.labels", lab.data(), n, &n, 1, kTag);
         transcribe::debug::dump_host_f32("ctc.align.scores", ao.frame_scores.data(), n, &n, 1, kTag);
+    }
+}
+
+// Groups a segment's tokens into words the way map_to_ctc_labels does (a new
+// word at each leading U+2581, or one per token for zh / ja) and links both
+// directions. The aligner re-tokenizes the text, so the counts can differ;
+// the tokens then stay unlinked.
+template <typename Result>
+void link_token_words(const TextProcessor &                    text,
+                      bool                                     spaced,
+                      const transcribe_session::SegmentEntry & seg,
+                      Result &                                 out) {
+    std::vector<int> starts;
+    const int        end = seg.first_token + seg.n_tokens;
+    for (int i = seg.first_token; i < end; ++i) {
+        if (starts.empty() || !spaced || text.token(out.tokens[i].id).compare(0, 3, "\xE2\x96\x81") == 0) {
+            starts.push_back(i);
+        }
+    }
+    if (static_cast<int>(starts.size()) != seg.n_words) {
+        return;
+    }
+    starts.push_back(end);
+    for (int w = 0; w < seg.n_words; ++w) {
+        auto & word      = out.words[seg.first_word + w];
+        word.first_token = starts[w];
+        word.n_tokens    = starts[w + 1] - starts[w];
+        for (int i = starts[w]; i < starts[w + 1]; ++i) {
+            out.tokens[i].word_index = seg.first_word + w;
+            out.tokens[i].t0_ms      = word.t0_ms;
+            out.tokens[i].t1_ms      = word.t1_ms;
+        }
     }
 }
 
@@ -1254,12 +1957,29 @@ void assemble_result(CohereV2Model * m, const RunConfig & rc, const std::vector<
     out.segments.clear();
     out.words.clear();
     out.tokens.clear();
+    auto append_tokens = [&](const PieceResult & piece, transcribe_session::SegmentEntry & seg) {
+        bool join = seg.n_tokens > 0 && !no_space;
+        for (auto token : piece.tokens) {
+            token.seg_index = static_cast<int>(out.segments.size());
+            if (join) {
+                token.text.insert(0, " ");
+                join = false;
+            }
+            out.tokens.push_back(std::move(token));
+            ++seg.n_tokens;
+        }
+    };
 
     const int64_t ms_per_frame = static_cast<int64_t>(hp.fe_hop_length) * 1000 / hp.fe_sample_rate;
     if (rc.ts_kind == TRANSCRIBE_TIMESTAMPS_NONE) {
         if (!full.empty()) {
             transcribe_session::SegmentEntry seg{};
             seg.text = full;
+            for (const auto & piece : pieces) {
+                if (!piece.text.empty()) {
+                    append_tokens(piece, seg);
+                }
+            }
             out.segments.push_back(std::move(seg));
         }
         return;
@@ -1270,7 +1990,9 @@ void assemble_result(CohereV2Model * m, const RunConfig & rc, const std::vector<
         const int64_t t1 = (offset_frames + p.n_mel_valid) * ms_per_frame;
         if (!p.text.empty()) {
             transcribe_session::SegmentEntry seg{};
-            seg.text       = p.text;
+            seg.text        = p.text;
+            seg.first_token = static_cast<int>(out.tokens.size());
+            append_tokens(p, seg);
             seg.t0_ms      = t0;
             seg.t1_ms      = t1;
             seg.first_word = static_cast<int>(out.words.size());
@@ -1285,6 +2007,7 @@ void assemble_result(CohereV2Model * m, const RunConfig & rc, const std::vector<
                 }
             }
             seg.n_words = static_cast<int>(out.words.size()) - seg.first_word;
+            link_token_words(m->text, !no_space || rc.language == "auto", seg, out);
             out.segments.push_back(std::move(seg));
         }
         offset_frames += p.n_mel_valid;
@@ -1303,6 +2026,69 @@ void log_alignment_errors(const std::vector<PieceResult> & pieces) {
 // ---------------------------------------------------------------------------
 // Single utterance
 // ---------------------------------------------------------------------------
+
+transcribe_status encode_group(CohereV2Session *         s,
+                               CohereV2Model *           m,
+                               const float *             pcm,
+                               const ChunkSpan *         spans,
+                               std::vector<GroupPiece> & group,
+                               EncodeOptions             opt) {
+    const size_t capacity = m->pages->graph_capacity(m->hparams);
+    if (auto st = new_compute_ctx(s, group.size() * 9000, capacity); st != TRANSCRIBE_OK) {
+        return st;
+    }
+    auto * graph = ggml_new_graph_custom(s->compute_ctx, capacity, false);
+    for (size_t i = 0; i < group.size(); i++) {
+        auto & piece = group[i];
+        opt.group    = &piece;
+        if (auto st = encode_piece(s, m, pcm + spans[i].start, spans[i].end - spans[i].start, opt, piece.output);
+            st != TRANSCRIBE_OK) {
+            return st;
+        }
+    }
+    const auto start      = ggml_time_us();
+    // Expand every piece up to the same boundary before entering the
+    // next block. Only the last piece triggers the slot swap.
+    auto &     boundaries = group.back().graph.page_inputs;
+    for (size_t page = 0; page < boundaries.size(); page++) {
+        for (auto & piece : group) {
+            ggml_build_forward_expand(graph, piece.graph.page_inputs[page]);
+        }
+    }
+    for (auto & piece : group) {
+        ggml_build_forward_expand(graph, piece.graph.states.front());
+    }
+    PageRun run(*m->pages, s->sched, boundaries);
+    auto    st = alloc_and_compute(
+        s, graph,
+        [&] {
+            for (auto & piece : group) {
+                ggml_backend_tensor_set(piece.graph.mel_in, piece.mel.data(), 0, piece.mel.size() * sizeof(float));
+                fill_encoder_inputs(piece.graph, m->hparams);
+            }
+        },
+        "group");
+    if (st != TRANSCRIBE_OK) {
+        return st;
+    }
+    if (run.status != TRANSCRIBE_OK) {
+        return run.status;
+    }
+    if (run.next != m->pages->offsets.size()) {
+        log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: missing grouped paging boundary", kTag);
+        return TRANSCRIBE_ERR_BACKEND;
+    }
+    for (auto & piece : group) {
+        for (auto * t : piece.graph.states) {
+            auto & state = piece.states.emplace_back(ggml_nelements(t));
+            ggml_backend_tensor_get(t, state.data(), 0, ggml_nbytes(t));
+        }
+    }
+    group.front().output.enc_us = ggml_time_us() - start;
+    log_msg(TRANSCRIBE_LOG_LEVEL_INFO, "group %zu pages %zu wait %lld us encode %lld us", group.size(), run.next,
+            (long long) run.wait_us, (long long) group.front().output.enc_us);
+    return TRANSCRIBE_OK;
+}
 
 // Transcribes one recording (chunked when long) into the session's result
 // slot. Returns OK, ABORTED (partial result kept), OUTPUT_TRUNCATED (result
@@ -1336,10 +2122,20 @@ transcribe_status transcribe_one(CohereV2Session * s,
     }
     const DumpLevel dump = allow_dumps ? rc.dump : DumpLevel::None;
 
-    std::vector<PieceResult> pieces;
-    bool                     aborted = false;
-    transcribe_status        err     = TRANSCRIBE_OK;
-    int64_t                  mel_us = 0, enc_us = 0, dec_us = 0;
+    std::vector<PieceResult>                            pieces;
+    bool                                                aborted = false;
+    transcribe_status                                   err     = TRANSCRIBE_OK;
+    int64_t                                             mel_us = 0, enc_us = 0, dec_us = 0;
+    // The per-piece projection and timestamp graphs must outlive decoder resets.
+    std::unique_ptr<ggml_context, decltype(&ggml_free)> grouped_ctx(nullptr, ggml_free);
+    std::vector<GroupPiece>                             group;
+    size_t                                              first       = 0;
+    // A group shares one pass over the paged weights. Keep short trailing
+    // slivers on the original path so partial-result handling stays local.
+    const size_t                                        group_limit = m->pages ? m->pages->group_limit : 1;
+    const bool   grouped = group_limit > 1 && spans.size() > 1 && dump == DumpLevel::None &&
+                           spans.back().end - spans.back().start >= size_t(2 * hp.fe_hop_length);
+    MelLookahead ahead{ pcm, spans, 0, {}, {} };
     for (size_t ci = 0; ci < spans.size(); ++ci) {
         if (s->poll_abort()) {
             aborted = true;
@@ -1354,11 +2150,51 @@ transcribe_status transcribe_one(CohereV2Session * s,
         }
         Encoded       enc;
         EncodeOptions eo;
-        eo.heads             = rc.want_words() || (dump >= (long_form ? DumpLevel::Decoder : DumpLevel::Light));
+#ifndef TRANSCRIBE_ENABLE_VALIDATION_HOOKS
+        if (!m->pages && spans.size() > 1 && dump == DumpLevel::None &&
+            m->plan.primary_kind == transcribe::BackendKind::Vulkan) {
+            ahead.next = ci + 1;
+            eo.ahead   = &ahead;
+        }
+#endif
+        eo.draft             = rc.draft;
+        eo.heads             = rc.want_words() || (m->caps.max_timestamp_kind == TRANSCRIBE_TIMESTAMPS_WORD &&
+                                                   dump >= (long_form ? DumpLevel::Decoder : DumpLevel::Light));
         eo.dump              = dump;
         eo.long_form         = long_form;
         eo.parity_suffix     = (!long_form && dump != DumpLevel::None) ? "" : nullptr;
-        transcribe_status st = encode_piece(s, m, pcm + sp.start, sp.end - sp.start, eo, enc);
+        transcribe_status st = TRANSCRIBE_OK;
+        if (grouped) {
+            if (ci == first + group.size()) {
+                group.clear();
+                grouped_ctx.reset();
+                first = ci;
+                group.resize(std::min(group_limit, spans.size() - ci));
+                st = encode_group(s, m, pcm, spans.data() + ci, group, eo);
+                grouped_ctx.reset(std::exchange(s->compute_ctx, nullptr));
+            }
+            if (st == TRANSCRIBE_OK) {
+                auto & piece = group[ci - first];
+                auto & eg    = piece.graph;
+                enc          = std::move(piece.output);
+                const auto t = ggml_time_us();
+                st           = alloc_and_compute(
+                    s, eg.graph,
+                    [&] {
+                        for (size_t i = 0; i < eg.tail_inputs.size(); i++) {
+                            auto & data = i < piece.states.size() ? piece.states[i] : piece.mel;
+                            ggml_backend_tensor_set(eg.tail_inputs[i], data.data(), 0, data.size() * sizeof(float));
+                        }
+                    },
+                    "tail");
+                if (st == TRANSCRIBE_OK) {
+                    read_outputs(eg, hp, eo.heads, enc);
+                }
+                enc.enc_us += ggml_time_us() - t;
+            }
+        } else {
+            st = encode_piece(s, m, pcm + sp.start, sp.end - sp.start, eo, enc);
+        }
         if (st == TRANSCRIBE_ERR_INVALID_ARG && long_form && pieces.size() > 0) {
             // A trailing sliver shorter than two mel frames: nothing to
             // transcribe (the reference would feed NaN features).
@@ -1383,14 +2219,15 @@ transcribe_status transcribe_one(CohereV2Session * s,
         const int64_t          t_dec0 = ggml_time_us();
         std::vector<StreamOut> outs;
         DecodeRequest          dr;
-        dr.prompt    = &rc.prompt;
-        dr.cap       = rc.cap;
-        dr.kv_type   = rc.kv_type;
-        dr.dump      = dump;
-        dr.long_form = long_form;
-        st           = decode_streams(s, m, { &enc }, dr, outs);
+        dr.token_probs = rc.token_probs;
+        dr.prompt      = &rc.prompt;
+        dr.cap         = rc.cap;
+        dr.kv_type     = rc.kv_type;
+        dr.dump        = dump;
+        dr.long_form   = long_form;
+        st             = decode_streams(s, m, { &enc }, dr, outs);
         if (!outs.empty()) {
-            pr.text      = m->text.decode(outs[0].generated.data(), outs[0].generated.size());
+            decode_piece(m->text, outs[0], pr);
             pr.truncated = outs[0].truncated;
         }
         if (st == TRANSCRIBE_OK && rc.want_words()) {
@@ -1451,6 +2288,7 @@ transcribe_status run(transcribe_session *          session,
     if (s->poll_abort()) {
         return TRANSCRIBE_ERR_ABORTED;
     }
+    std::lock_guard<std::mutex> lock(m->compute_mutex);
     transcribe::debug::init();
     RunConfig rc;
     if (const auto st = make_run_config(s, m, params, rc); st != TRANSCRIBE_OK) {
@@ -1481,10 +2319,15 @@ transcribe_status run_batch(transcribe_session *          session,
     if (m == nullptr || m->plan.scheduler_list.empty() || !m->mel.has_value()) {
         return TRANSCRIBE_ERR_INVALID_ARG;
     }
+    std::lock_guard<std::mutex> lock(m->compute_mutex);
     transcribe::debug::init();
     RunConfig rc;
     if (const auto st = make_run_config(s, m, params, rc); st != TRANSCRIBE_OK) {
         return st;
+    }
+    if (rc.draft) {
+        log_msg(TRANSCRIBE_LOG_LEVEL_WARN, "%s: draft unavailable for batch API, using normal decoding", kTag);
+        rc.draft = false;
     }
     const HParams & hp = m->hparams;
     ChunkerParams   cp;
@@ -1559,6 +2402,7 @@ transcribe_status run_batch(transcribe_session *          session,
         const int64_t          t_dec0 = ggml_time_us();
         std::vector<StreamOut> outs;
         DecodeRequest          dr;
+        dr.token_probs     = rc.token_probs;
         dr.prompt          = &rc.prompt;
         dr.cap             = rc.cap;
         dr.kv_type         = rc.kv_type;
@@ -1572,8 +2416,8 @@ transcribe_status run_batch(transcribe_session *          session,
             }
             PieceResult pr;
             pr.n_mel_valid = encs[b].n_mel_valid;
-            pr.text        = m->text.decode(outs[i].generated.data(), outs[i].generated.size());
-            pr.truncated   = outs[i].truncated;
+            decode_piece(m->text, outs[i], pr);
+            pr.truncated = outs[i].truncated;
             if (st == TRANSCRIBE_OK && rc.want_words()) {
                 align_piece(m, rc, encs[b], false, pr);
             }
@@ -1664,7 +2508,8 @@ extern const Arch arch = {
     /* .stream_feed      = */ nullptr,
     /* .stream_finalize  = */ nullptr,
     /* .stream_reset     = */ nullptr,
-    /* .accepts_ext_kind = */ nullptr,
+    /* .accepts_ext_kind = */ accepts_ext_kind,
+    /* .run_validate = */ run_validate,
 };
 
 }  // namespace transcribe::cohere_v2

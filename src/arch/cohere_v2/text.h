@@ -55,7 +55,7 @@ class TextProcessor {
 
     // `processor.decode(ids, skip_special_tokens=True)` of one sequence: the
     // tokenizer decode without special tokens, then Python str.strip().
-    std::string decode(const int32_t * ids, size_t n) const;
+    std::string decode(const int32_t * ids, size_t n, std::vector<std::string> * fragments = nullptr) const;
 
     // `tokenizer.convert_tokens_to_string(pieces)` of the pieces of `ids`
     // (the decoder pipeline; specials are NOT skipped).
@@ -99,21 +99,19 @@ class TextProcessor {
     bool              charsmap_transform(const char * s, size_t n, const char *& out, size_t & out_len) const;
     void              bpe(const std::string & normalized, std::vector<int32_t> & ids) const;
 
-    std::vector<std::string>                 tokens_;
-    std::vector<int32_t>                     token_type_;
-    std::vector<int32_t>                     token_to_label_;
-    std::unordered_map<std::string, int32_t> piece_to_id_;
-    std::unordered_map<uint32_t, int32_t>    char_to_id_;           // single-code-point pieces
-    int32_t                                  ascii_id_[128] = {};   // the same for ASCII, -1 if absent
-    std::vector<MergeRule>                   merge_table_;          // power-of-two size
-    int                                      merge_shift_  = 64;
-    int32_t                                  byte_id_[256] = {};    // <0xNN> pieces, -1 if absent
-    std::vector<AddedNode>                   added_nodes_;
-    std::vector<uint8_t>                     charsmap_;             // tokenizer.ggml.precompiled_charsmap
-    std::vector<uint32_t>                    trie_units_;           // its darts-clone double array
-    bool                                     trie_root_[256] = {};  // the trie has a key starting with this byte
-    size_t                                   pool_offset_    = 0;   // its normalized strings
-    int32_t                                  unk_id_         = 0;
+    std::vector<std::string>              tokens_;
+    std::vector<int32_t>                  token_type_;
+    std::vector<int32_t>                  token_to_label_;
+    std::unordered_map<uint32_t, int32_t> char_to_id_;           // single-code-point pieces
+    int32_t                               ascii_id_[128] = {};   // the same for ASCII, -1 if absent
+    std::vector<MergeRule>                merge_table_;          // power-of-two size
+    int                                   merge_shift_  = 64;
+    int32_t                               byte_id_[256] = {};    // <0xNN> pieces, -1 if absent
+    std::vector<AddedNode>                added_nodes_;
+    std::vector<uint8_t>                  normalized_strings_;   // tokenizer.ggml.precompiled_charsmap
+    std::vector<uint32_t>                 trie_units_;           // its darts-clone double array
+    bool                                  trie_root_[256] = {};  // the trie has a key starting with this byte
+    int32_t                               unk_id_         = 0;
 };
 
 // `_normalize_ctc_text(text, keep_spaces, language)`; `language` is a code,

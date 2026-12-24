@@ -1189,6 +1189,18 @@ if(TRANSCRIBE_BUILD_REAL_MODEL_TESTS)
     set_tests_properties(transcribe_parakeet_unified_real_smoke PROPERTIES
         SKIP_RETURN_CODE 77)
 
+    add_executable(transcribe_cohere_v2_token_probs
+        cohere_v2_token_probs.cpp)
+    target_link_libraries(transcribe_cohere_v2_token_probs
+        PRIVATE transcribe transcribe-common-example)
+    target_compile_definitions(transcribe_cohere_v2_token_probs PRIVATE
+        "TRANSCRIBE_TEST_SAMPLES_DIR=\"${CMAKE_SOURCE_DIR}/samples\"")
+    transcribe_apply_warnings(transcribe_cohere_v2_token_probs)
+    add_test(NAME transcribe_cohere_v2_token_probs
+        COMMAND transcribe_cohere_v2_token_probs)
+    set_tests_properties(transcribe_cohere_v2_token_probs PROPERTIES
+        SKIP_RETURN_CODE 77)
+
     # SenseVoice "auto" alias at the generic language gate.
     add_executable(transcribe_sensevoice_language_gate_smoke
         sensevoice_language_gate_smoke.cpp)

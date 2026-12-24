@@ -15,6 +15,7 @@
 #extension GL_NV_cooperative_matrix_decode_vector : enable
 #endif
 #extension GL_EXT_buffer_reference : enable
+#extension GL_EXT_buffer_reference_uvec2 : require
 #extension GL_KHR_shader_subgroup_ballot : enable
 #extension GL_KHR_shader_subgroup_vote : enable
 #ifdef DATA_A_BF16
@@ -106,6 +107,8 @@ layout (push_constant) uniform parameter
     uint broadcast3_mp;
     uint div_Ls0;
     uint div_Ls1;
+    uvec2 bias;
+    uvec2 residual;
 #endif
 } p;
 
@@ -118,6 +121,22 @@ layout (binding = 0) readonly buffer A {uint8_t data_a[];};
 layout (binding = 1) readonly buffer B {B_TYPE data_b[];};
 layout (binding = 2) writeonly buffer D {D_TYPE data_d[];};
 #ifndef MUL_MAT_ID
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Addend { float values[]; };
+
+D_TYPE addEpilogue(const in uint r, const in uint c, const in D_TYPE elem, const in uint ir, const in uint ic) {
+    uint row = ir * BM + r;
+    uint col = ic * BN + c;
+    if (row >= p.M || col >= p.N) {
+        return elem;
+    }
+    // Non-streaming dispatches reuse the Stream-K tile count for the scale.
+    float result = (elem + Addend(p.bias).values[row]) * uintBitsToFloat(p.k_units_per_tile);
+    if (p.residual != uvec2(0)) {
+        result += Addend(p.residual).values[col * p.stride_d + row];
+    }
+    return result;
+}
+
 layout (binding = 3) writeonly buffer S {D_TYPE data_s[];};
 #endif
 #if defined(MUL_MAT_ID) && defined(GGML_VULKAN_COOPMAT2_DECODE_VECTOR)
@@ -528,6 +547,9 @@ void main() {
 
             coopmat<D_TYPE, gl_ScopeWorkgroup, BM, BNover4, gl_MatrixUseAccumulator> mat_d = coopmat<D_TYPE, gl_ScopeWorkgroup, BM, BNover4, gl_MatrixUseAccumulator>(sum);
 
+            if (p.bias != uvec2(0)) {
+                coopMatPerElementNV(mat_d, mat_d, addEpilogue, ir, ic);
+            }
             coopMatStoreTensorNV(mat_d, data_d, pos_d, sliceTensorLayoutNV(tensorLayoutD, ic * BN, BNover4, ir * BM, BM), tensorViewTranspose);
             return;
         } else if (!stream_k && enable_smaller_matrices && ic * BN + BNover2 >= p.N) {
@@ -571,6 +593,9 @@ void main() {
 
             coopmat<D_TYPE, gl_ScopeWorkgroup, BM, BNover2, gl_MatrixUseAccumulator> mat_d = coopmat<D_TYPE, gl_ScopeWorkgroup, BM, BNover2, gl_MatrixUseAccumulator>(sum);
 
+            if (p.bias != uvec2(0)) {
+                coopMatPerElementNV(mat_d, mat_d, addEpilogue, ir, ic);
+            }
             coopMatStoreTensorNV(mat_d, data_d, pos_d, sliceTensorLayoutNV(tensorLayoutD, ic * BN, BNover2, ir * BM, BM), tensorViewTranspose);
             return;
         } else {
@@ -625,6 +650,9 @@ void main() {
                     coopMatStoreTensorNV(mat_d, data_d, pos_d, sliceTensorLayoutNV(tensorLayoutD, ic * BN, BN, ir * BM, BM), tensorViewTranspose);
                 }
             } else {
+                if (p.bias != uvec2(0)) {
+                    coopMatPerElementNV(mat_d, mat_d, addEpilogue, ir, ic);
+                }
                 coopMatStoreTensorNV(mat_d, data_d, pos_d, sliceTensorLayoutNV(tensorLayoutD, ic * BN, BN, ir * BM, BM), tensorViewTranspose);
             }
         }
@@ -787,6 +815,9 @@ void main() {
         // Call callback to store each element, remapping row through shared memory
         coopMatPerElementNV(mat_d, mat_d, perElemOpD, ir, ic);
 #else
+        if (p.bias != uvec2(0)) {
+            coopMatPerElementNV(mat_d, mat_d, addEpilogue, ir, ic);
+        }
         coopMatStoreTensorNV(mat_d, data_d, pos_d, sliceTensorLayoutNV(tensorLayoutD, ic * BN, BN, ir * BM, BM), tensorViewTranspose);
 #endif
     }

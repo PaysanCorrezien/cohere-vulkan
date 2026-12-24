@@ -36,10 +36,10 @@ struct cli_args {
     int                        n_ctx        = 0;      // 0 = model's true max; >0 lowers the cap
     transcribe_kv_type         kv_type      = TRANSCRIBE_KV_TYPE_AUTO;
     transcribe_backend_request backend      = TRANSCRIBE_BACKEND_AUTO;
-    int                        device_index = -1;     // --device N: -1 = auto, >=0 = exact registry device
-    std::string                adapter_path;  // --adapter: fine-tuning adapter merged at load
-    bool                       no_mmap      = false;  // --no-mmap: copy weights instead of mapping the file
-    transcribe_timestamp_kind  timestamps   = TRANSCRIBE_TIMESTAMPS_AUTO;
+    int                        device_index = -1;   // --device N: -1 = auto, >=0 = exact registry device
+    std::string                adapter_path;        // --adapter: fine-tuning adapter merged at load
+    bool                       no_mmap    = false;  // --no-mmap: copy weights instead of mapping the file
+    transcribe_timestamp_kind  timestamps = TRANSCRIBE_TIMESTAMPS_AUTO;
 
     // Generic prompting (transcribe_run_params::vocabulary / prompt / prefix).
     std::vector<std::string> vocabulary;  // --vocabulary TERMS / --vocabulary-file PATH
@@ -72,6 +72,8 @@ struct cli_args {
     // default (OFF). --diarize / --no-diarize set this.
     bool diarize     = true;
     bool diarize_set = false;
+
+    bool disable_token_probs = false;
 
     // Transcript style (cohere_v2). DEFAULT = the model's default
     // (verbatim for cohere_v2). --style verbatim|clean sets this; other

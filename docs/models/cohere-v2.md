@@ -192,8 +192,16 @@ The field is generic. It was introduced with this family and appended to
 
 ### Word timestamps
 
-`--timestamps word` (API `TRANSCRIBE_TIMESTAMPS_WORD`; `auto` behaves the
-same for this family) returns one entry per word with start and end times at
+The default `--timestamps auto` returns the segment span of each audio piece.
+Both `segment` and `none` skip word alignment. The first request for word
+times reopens the original GGUF and loads the two heads once per model.
+Keep that file available until then. A failed load can be retried, and
+segment timing remains available. Subsequent sessions share the loaded heads
+until the model is freed.
+
+`--timestamps word` (API `TRANSCRIBE_TIMESTAMPS_WORD`) returns one entry
+per word. This family also accepts `token` as an alias and reports the
+returned kind as `WORD`. Start and end times have
 **10 ms** resolution. The pipeline is the upstream reference's
 `align_word_timestamps(timestamp_mode="boundary_head")`, ported exactly:
 
@@ -208,7 +216,8 @@ exposed, and there is no timestamp-mode API. Chinese and Japanese are timed
 per token (one "word" per token) when the language is given explicitly.
 Long-form word times are offset by each piece's start. If alignment fails on a
 piece, the failure is logged and that piece has no words, which is what the
-reference does. The timestamp heads stay F32 in every quant preset.
+reference does. The heads default to F32. The [quantizer](../tools/quantization.md) can
+compress the CTC matrix or omit both heads for segment-only use.
 
 `--timestamps none` skips both heads and the alignment, which makes runs
 that only need text slightly faster.

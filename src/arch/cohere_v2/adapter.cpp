@@ -97,8 +97,8 @@ bool read_adapter(const char * path, std::vector<float> & data, bool & upper) {
         return false;
     }
     unsigned long long begin = 0, end = 0;
-    if (std::sscanf(json_field(header, key, "data_offsets").c_str(), "%llu , %llu", &begin, &end) != 2 ||
-        end < begin || (end - begin) % sizeof(float) != 0) {
+    if (std::sscanf(json_field(header, key, "data_offsets").c_str(), "%llu , %llu", &begin, &end) != 2 || end < begin ||
+        (end - begin) % sizeof(float) != 0) {
         log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: %s: bad data_offsets", kTag, path);
         return false;
     }
@@ -242,8 +242,8 @@ transcribe_status merge_dora_adapter(Weights & w, const char * path, const std::
         need += static_cast<size_t>(t->ne[0] * kRank + kRank * t->ne[1] + t->ne[1]);
     }
     if (need != data.size()) {
-        log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: %s holds %zu values, this model needs %zu (wrong base model?)",
-                kTag, path, data.size(), need);
+        log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: %s holds %zu values, this model needs %zu (wrong base model?)", kTag,
+                path, data.size(), need);
         return TRANSCRIBE_ERR_INVALID_ARG;
     }
     const float * p = data.data();

@@ -33,29 +33,43 @@ int subsample_stage(int l, const HParams & hp);
 // Subsampled length after all stages.
 int subsample_length(int l, const HParams & hp);
 
+// Nodes and leaves for an unpacked block, plus tiled subsampling, masks,
+// projection and the optional draft or timestamp heads.
+inline size_t encoder_graph_capacity(const HParams & hp) {
+    return 2048 + 128 * static_cast<size_t>(hp.enc_n_layers);
+}
+
 struct EncoderConfig {
-    int       n_mel_frames = 0;      // T_mel
-    int       n_mel_valid  = 0;      // L
-    bool      heads        = false;  // CTC + boundary heads
-    DumpLevel dump_level   = DumpLevel::None;
-    bool      long_form    = false;  // long-form dump set (enc.final, ctc.logits, wbh.logits)
+    ggml_context * draft        = nullptr;
+    bool           group        = false;
+    int            first_paged  = -1;
+    int            n_mel_frames = 0;      // T_mel
+    int            n_mel_valid  = 0;      // L
+    bool           heads        = false;  // CTC + boundary heads
+    DumpLevel      dump_level   = DumpLevel::None;
+    bool           long_form    = false;  // long-form dump set (enc.final, ctc.logits, wbh.logits)
     // Primary backend kind, for the few ops whose fastest ggml form differs
     // by backend (see encoder.cpp). The CPU graph is the reference-dtype
     // parity path; GPU-only forms never run on CPU.
-    bool      gpu          = false;
-    bool      metal        = false;
+    bool           gpu          = false;
+    bool           metal        = false;
+    bool           vulkan       = false;
     // Pre-encode depthwise convs as ggml's direct op: on GPUs, and on the CPU
     // for quantized files only (BF16 / F16 / F32 keep the im2col form there).
-    bool      dw_direct    = false;
+    bool           dw_direct    = false;
     // GPU: ggml's NEOX rope from positions instead of the six-op form over
     // cos / sin tables (lets backends fuse RMS_NORM, MUL, ROPE).
-    bool      rope_ext     = false;
+    bool           rope_ext     = false;
     // GPU experiment: encoder self-attention as ggml_flash_attn_ext.
-    bool      flash_attn   = false;
+    bool           flash_attn   = false;
 };
 
 struct EncoderGraph {
-    ggml_cgraph * graph = nullptr;
+    std::vector<ggml_tensor *> draft_ids;
+    std::vector<ggml_tensor *> states;
+    std::vector<ggml_tensor *> tail_inputs;
+    std::vector<ggml_tensor *> page_inputs;
+    ggml_cgraph *              graph = nullptr;
 
     // Inputs (host-filled after allocation).
     ggml_tensor *              mel_in    = nullptr;  // [T_mel, n_mels]

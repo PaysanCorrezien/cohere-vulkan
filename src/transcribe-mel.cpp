@@ -464,9 +464,10 @@ transcribe_status MelFrontend::compute(const float *        pcm,
             window_f32[i] = static_cast<float>(window_[i]);
         }
     } else {
-        // FP64 path (Parakeet, Cohere): unchanged. emph buffer + fp64
-        // padded, identical to the original implementation.
-        std::vector<double> emph(n_samples);
+        // Write the emphasized signal directly between the padding regions.
+        const size_t extra = no_pad ? static_cast<size_t>(n_fft - win) : 2 * static_cast<size_t>(pad);
+        padded.resize(n_samples + extra);
+        double * emph = padded.data() + (no_pad ? 0 : pad);
         if (cfg_.pre_emphasis != 0.0f) {
             const double alpha = static_cast<double>(cfg_.pre_emphasis);
             emph[0]            = static_cast<double>(pcm[0]);
@@ -479,28 +480,10 @@ transcribe_status MelFrontend::compute(const float *        pcm,
             }
         }
 
-        if (no_pad) {
-            // PyTorch center=False: no input padding. Sized so that the
-            // last frame (start=(n_frames-1)*hop) can read n_fft samples
-            // without overflowing. The trailing (n_fft - win_length) slots
-            // beyond the data are read but always multiplied by zero in
-            // the left-aligned window, so their value is irrelevant.
-            padded.resize(n_samples + static_cast<size_t>(n_fft - win), 0.0);
-            std::memcpy(padded.data(), emph.data(), n_samples * sizeof(double));
-        } else {
-            padded.resize(n_samples + 2 * static_cast<size_t>(pad));
-            if (use_reflect) {
-                for (int i = 0; i < pad; ++i) {
-                    padded[i] = emph[static_cast<size_t>(pad - i)];
-                }
-                std::memcpy(padded.data() + pad, emph.data(), n_samples * sizeof(double));
-                for (int i = 0; i < pad; ++i) {
-                    padded[static_cast<size_t>(pad) + n_samples + i] = emph[n_samples - 2 - static_cast<size_t>(i)];
-                }
-            } else {
-                std::memset(padded.data(), 0, static_cast<size_t>(pad) * sizeof(double));
-                std::memcpy(padded.data() + pad, emph.data(), n_samples * sizeof(double));
-                std::memset(padded.data() + pad + n_samples, 0, static_cast<size_t>(pad) * sizeof(double));
+        if (use_reflect) {
+            for (int i = 0; i < pad; ++i) {
+                padded[i]           = emph[pad - i];
+                emph[n_samples + i] = emph[n_samples - 2 - static_cast<size_t>(i)];
             }
         }
     }
@@ -522,7 +505,9 @@ transcribe_status MelFrontend::compute(const float *        pcm,
     // log mode (whisper_mode): per_utterance writes log10(max(x, 1e-10));
     // per_feature writes log(x + 2^-24) (natural log; base is irrelevant
     // to the per-bin mean/std normalize that follows).
-    std::vector<float> log_mel(static_cast<size_t>(n_mels) * static_cast<size_t>(n_frames));
+    std::vector<float> scratch;
+    auto &             log_mel = cfg_.normalize == "per_feature" ? out_mel : scratch;
+    log_mel.resize(static_cast<size_t>(n_mels) * static_cast<size_t>(n_frames));
 
     const bool whisper_mode = (cfg_.normalize == "per_utterance" || cfg_.normalize == "global");
 

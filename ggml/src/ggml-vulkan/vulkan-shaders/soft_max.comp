@@ -26,6 +26,7 @@ layout (push_constant) uniform parameter
 #include "types.glsl"
 
 layout(constant_id = 0) const uint BLOCK_SIZE = 32;
+layout(constant_id = 1) const bool UNROLL = true;
 layout(local_size_x_id = 0, local_size_y = 1, local_size_z = 1) in;
 
 layout (binding = 0) readonly buffer X {A_TYPE data_a[];};
@@ -175,7 +176,7 @@ void main() {
     // instantiate the soft_max function for several different
     // dimensions, to allow loop unrolling
     uint num_blocks = (p.KX + BLOCK_SIZE - 1) / BLOCK_SIZE;
-    if (num_blocks > 32) {
+    if (!UNROLL || num_blocks > 32) {
         soft_max(num_blocks);
     } else if (num_blocks > 16) {
         soft_max(32);

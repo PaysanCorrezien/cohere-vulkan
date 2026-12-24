@@ -37,7 +37,15 @@ void main() {
 
     float sum = 0.0;
 
-    if (nc == 4) {
+    // A normal convolution receives n_t + nc - 1 samples. Equal lengths
+    // with a multi-tap kernel denote the unpadded channel-major transpose.
+    if (ncs == n_t && nc > 1) {
+        for (uint tap = 0; tap < nc; ++tap) {
+            uint token = i2 + tap - nc / 2;
+            float sample_value = token < n_t ? src0[token * nr + i1] : 0.0;
+            sum += sample_value * src1[src1_base + tap];
+        }
+    } else if (nc == 4) {
         sum = dot(
             vec4(src0[src0_base], src0[src0_base + 1], src0[src0_base + 2], src0[src0_base + 3]),
             vec4(src1[src1_base], src1[src1_base + 1], src1[src1_base + 2], src1[src1_base + 3])

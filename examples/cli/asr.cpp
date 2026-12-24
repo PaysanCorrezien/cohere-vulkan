@@ -4,6 +4,7 @@
 
 #include "cli.h"
 #include "transcribe.h"
+#include "transcribe/cohere_v2.h"
 #include "transcribe/parakeet.h"
 #include "transcribe/voxtral_realtime.h"
 #include "transcribe/whisper.h"
@@ -273,9 +274,9 @@ int run_asr_batch(const cli_args & args, std::ofstream * output) {
 
     struct transcribe_model_load_params mp;
     transcribe_model_load_params_init(&mp);
-    mp.backend = args.backend;
-    mp.device  = args.device_index >= 0 ? transcribe_device_get(args.device_index) : nullptr;
-    mp.no_mmap = args.no_mmap;
+    mp.backend      = args.backend;
+    mp.device       = args.device_index >= 0 ? transcribe_device_get(args.device_index) : nullptr;
+    mp.no_mmap      = args.no_mmap;
     mp.adapter_path = args.adapter_path.empty() ? nullptr : args.adapter_path.c_str();
     if (args.device_index >= 0 && mp.device == nullptr) {
         std::fprintf(stderr, "error: --device index %d is not available\n", args.device_index);
@@ -334,6 +335,13 @@ int run_asr_batch(const cli_args & args, std::ofstream * output) {
         rp.diarize = args.diarize ? TRANSCRIBE_DIARIZE_MODE_ON : TRANSCRIBE_DIARIZE_MODE_OFF;
     }
     rp.transcript_style = args.transcript_style;
+    transcribe_cohere_v2_run_ext cohere;
+    if (args.disable_token_probs &&
+        transcribe_model_accepts_ext_kind(model, TRANSCRIBE_EXT_SLOT_RUN, TRANSCRIBE_EXT_KIND_COHERE_V2_RUN)) {
+        transcribe_cohere_v2_run_ext_init(&cohere);
+        cohere.disable_token_probs = true;
+        rp.family                  = &cohere.ext;
+    }
 
     // Whisper run extension. Allocated outside rp's scope so its
     // bytes outlive the per-file loop below; the library copies
@@ -743,6 +751,13 @@ int run_asr_file(const cli_args &           args,
         rp.diarize = args.diarize ? TRANSCRIBE_DIARIZE_MODE_ON : TRANSCRIBE_DIARIZE_MODE_OFF;
     }
     rp.transcript_style = args.transcript_style;
+    transcribe_cohere_v2_run_ext cohere;
+    if (args.disable_token_probs &&
+        transcribe_model_accepts_ext_kind(model, TRANSCRIBE_EXT_SLOT_RUN, TRANSCRIBE_EXT_KIND_COHERE_V2_RUN)) {
+        transcribe_cohere_v2_run_ext_init(&cohere);
+        cohere.disable_token_probs = true;
+        rp.family                  = &cohere.ext;
+    }
 
     struct transcribe_whisper_run_ext wx;
     transcribe_whisper_run_ext_init(&wx);
@@ -872,8 +887,8 @@ int run_asr_file(const cli_args &           args,
                 struct transcribe_timings t;
                 transcribe_timings_init(&t);
                 (void) transcribe_get_timings(ctx, &t);
-                std::fprintf(stderr, "run-timings: %.2f %.2f %.2f\n", t.mel_ms + t.encode_ms + t.decode_ms,
-                             t.encode_ms, t.decode_ms);
+                std::fprintf(stderr, "run-timings: %.2f %.2f %.2f\n", t.mel_ms + t.encode_ms + t.decode_ms, t.encode_ms,
+                             t.decode_ms);
             }
         }
     }

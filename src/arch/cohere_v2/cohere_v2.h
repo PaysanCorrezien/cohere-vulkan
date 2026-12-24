@@ -30,6 +30,7 @@
 #include "weights.h"
 
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <vector>
@@ -57,7 +58,8 @@ struct KvCache {
     int                   n_ctx   = 0;
     int                   T       = 0;
 
-    bool init(ggml_backend_t backend, const HParams & hp, int n_ctx, int T, ggml_type type);
+    bool flash = false;
+    bool init(ggml_backend_t backend, const HParams & hp, int n_ctx, int T, ggml_type type, bool use_flash = false);
     void free();
 
     KvCache() = default;
@@ -68,14 +70,28 @@ struct KvCache {
     KvCache & operator=(const KvCache &) = delete;
 };
 
+struct TimestampStorage {
+    std::unique_ptr<ggml_context, decltype(&ggml_free)> ctx{ nullptr, ggml_free };
+    load_common::WeightStorage                          storage;
+};
+
 struct CohereV2Model final : public transcribe_model {
-    HParams        hparams;
-    Weights        weights;
-    TextProcessor  text;
-    ggml_context * ctx_meta = nullptr;
+    HParams               hparams;
+    Weights               weights;
+    TextProcessor         text;
+    ggml_context *        draft_ctx = nullptr;
+    std::string           draft_path;
+    ggml_backend_buffer_t draft_buffer = nullptr;
+    ggml_context *        ctx_meta     = nullptr;
 
     transcribe::BackendPlan                plan;
     transcribe::load_common::WeightStorage weight_storage;
+
+    std::string                       model_path;
+    // The lazy upload and both run paths share the same backend instances.
+    std::mutex                        compute_mutex;
+    std::unique_ptr<TimestampStorage> heads;
+    bool                              no_mmap = false;
 
     // BF16/F16 -> F32 promoted weights (the weight slots point here).
     ggml_context *        f32_ctx    = nullptr;
@@ -94,11 +110,13 @@ struct CohereV2Model final : public transcribe_model {
 
     std::optional<transcribe::MelFrontend> mel;
 
-    CohereV2Model() = default;
+    std::unique_ptr<struct EncoderPages> pages;
+    CohereV2Model();
     ~CohereV2Model() override;
 };
 
 struct CohereV2Session final : public transcribe_session {
+    size_t                                scheduler_capacity = 0;
     std::vector<float>                    mel_buf;
     // Decoder caches, reused across runs / chunks (index = batch stream).
     std::vector<std::unique_ptr<KvCache>> caches;

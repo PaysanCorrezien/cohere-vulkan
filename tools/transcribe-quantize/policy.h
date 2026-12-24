@@ -65,7 +65,7 @@ struct Preset {
     // it should never trigger in practice.
     ggml_type    linear_fallback;
     // Attention output projection (attn.linear_out.weight). _M recipes
-    // bump this to Q8_0 for quality; uniform presets leave it at
+    // bump this above the encoder type for quality; uniform presets leave it at
     // linear_main.
     ggml_type    linear_attn_out;
     // Decoder token embedding (Embed bucket). GGML_TYPE_COUNT means "no
@@ -81,10 +81,12 @@ struct Preset {
     uint32_t     file_type;
     // FFN down projection under a family-scoped bump rule (see
     // is_bumped_ffn_down in policy.cpp; today cohere_v2 only). The _M
-    // recipes raise it one step above linear_main, like llama.cpp's
+    // recipes raise it above the base precision, like llama.cpp's
     // use_more_bits for ffn_down. GGML_TYPE_COUNT means "no bump" —
     // resolve to linear_main. Families without a bump rule never read it.
     ggml_type    linear_ffn_down = GGML_TYPE_COUNT;
+    // Optional base type for enc.* linear operands, including FFN down, excluding attention output.
+    ggml_type    linear_encoder  = GGML_TYPE_COUNT;
 };
 
 // Look up a preset by name. Case-insensitive so "Q4_K_M", "q4_k_m",
