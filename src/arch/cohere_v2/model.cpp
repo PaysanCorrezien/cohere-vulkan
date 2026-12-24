@@ -661,8 +661,8 @@ bool load_draft(CohereV2Model & model, const char * path) {
     auto linear = [&](const std::string & key, int in, int out) {
         return valid(key + ".weight", in, out, true) && valid(key + ".bias", out);
     };
-    if (!linear("in_proj", 1280, 768) || !linear("up", 768, 1536) || !linear("classifier", 768, 16385) ||
-        !valid("out_norm.weight", 768)) {
+    if (!linear("in_proj", model.hparams.enc_d_model, 768) || !linear("up", 768, 1536) ||
+        !linear("classifier", 768, 16385) || !valid("out_norm.weight", 768)) {
         return false;
     }
     for (const std::string p : { "pre_blocks.0.", "pre_blocks.1.", "blocks.0.", "blocks.1." }) {
@@ -804,14 +804,13 @@ transcribe_status make_run_config(CohereV2Session *             s,
     }
     rc.dump           = resolve_dump_level();
     const char * path = std::getenv("TRANSCRIBE_COHERE_V2_DRAFT");
-    rc.draft          = path && *path && hp.enc_d_model == 1280 && hp.enc_n_layers == 48 && style == "verbatim" &&
-                        rc.language == "en" && !rc.want_words() && rc.dump == DumpLevel::None &&
-                        m->plan.primary_kind == transcribe::BackendKind::Vulkan;
+    rc.draft          = path && *path && style == "verbatim" && rc.language == "en" && !rc.want_words() &&
+                        rc.dump == DumpLevel::None && m->plan.primary_kind == transcribe::BackendKind::Vulkan;
 
     if (path && *path && (!rc.draft || !load_draft(*m, path))) {
         log_msg(TRANSCRIBE_LOG_LEVEL_WARN,
-                "%s: draft unavailable, using normal decoding. Requires a valid 2B English verbatim head and Vulkan, "
-                "without word timestamps or dumps",
+                "%s: draft unavailable, using normal decoding. Requires an English verbatim head made for this model "
+                "and Vulkan, without word timestamps or dumps",
                 kTag);
         rc.draft = false;
     }
@@ -1891,6 +1890,38 @@ void align_piece(CohereV2Model * m, const RunConfig & rc, const Encoded & e, boo
     }
 }
 
+// Groups a segment's tokens into words the way map_to_ctc_labels does (a new
+// word at each leading U+2581, or one per token for zh / ja) and links both
+// directions. The aligner re-tokenizes the text, so the counts can differ;
+// the tokens then stay unlinked.
+template <typename Result>
+void link_token_words(const TextProcessor &                    text,
+                      bool                                     spaced,
+                      const transcribe_session::SegmentEntry & seg,
+                      Result &                                 out) {
+    std::vector<int> starts;
+    const int        end = seg.first_token + seg.n_tokens;
+    for (int i = seg.first_token; i < end; ++i) {
+        if (starts.empty() || !spaced || text.token(out.tokens[i].id).compare(0, 3, "\xE2\x96\x81") == 0) {
+            starts.push_back(i);
+        }
+    }
+    if (static_cast<int>(starts.size()) != seg.n_words) {
+        return;
+    }
+    starts.push_back(end);
+    for (int w = 0; w < seg.n_words; ++w) {
+        auto & word      = out.words[seg.first_word + w];
+        word.first_token = starts[w];
+        word.n_tokens    = starts[w + 1] - starts[w];
+        for (int i = starts[w]; i < starts[w + 1]; ++i) {
+            out.tokens[i].word_index = seg.first_word + w;
+            out.tokens[i].t0_ms      = word.t0_ms;
+            out.tokens[i].t1_ms      = word.t1_ms;
+        }
+    }
+}
+
 // Joins pieces into the session's result slot (or a ResultSet; same member
 // names): P decode(audio_chunk_index) / _reassemble_chunk_texts and
 // align_word_timestamps(audio_chunk_index).
@@ -1976,6 +2007,7 @@ void assemble_result(CohereV2Model * m, const RunConfig & rc, const std::vector<
                 }
             }
             seg.n_words = static_cast<int>(out.words.size()) - seg.first_word;
+            link_token_words(m->text, !no_space || rc.language == "auto", seg, out);
             out.segments.push_back(std::move(seg));
         }
         offset_frames += p.n_mel_valid;

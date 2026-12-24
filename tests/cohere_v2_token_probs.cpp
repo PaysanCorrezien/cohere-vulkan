@@ -54,6 +54,27 @@ static bool check_tokens(transcribe_session * session, const std::vector<float> 
         CHECK(transcribe_n_tokens(session) == 0 && expected == transcribe_full_text(session));
     }
     ext.disable_token_probs = false;
+    params.timestamps       = TRANSCRIBE_TIMESTAMPS_WORD;
+    CHECK(transcribe_run(session, audio.data(), n, &params) == TRANSCRIBE_OK);
+    CHECK(transcribe_n_words(session) > 0);
+    int next = 0;
+    for (int i = 0; i < transcribe_n_words(session); ++i) {
+        transcribe_word word;
+        transcribe_word_init(&word);
+        CHECK(transcribe_get_word(session, i, &word) == TRANSCRIBE_OK);
+        CHECK(word.first_token == next && word.n_tokens > 0);
+        std::string text;
+        for (; next < word.first_token + word.n_tokens; ++next) {
+            transcribe_token token;
+            transcribe_token_init(&token);
+            CHECK(transcribe_get_token(session, next, &token) == TRANSCRIBE_OK);
+            CHECK(token.word_index == i && token.t0_ms == word.t0_ms && token.t1_ms == word.t1_ms);
+            text += token.text;
+        }
+        CHECK(text.find(word.text) != std::string::npos);
+    }
+    CHECK(next == transcribe_n_tokens(session));
+    params.timestamps       = TRANSCRIBE_TIMESTAMPS_SEGMENT;
     const float * clips[]   = { audio.data(), audio.data() };
     const int     lengths[] = { n, n / 2 };
     CHECK(transcribe_run_batch(session, clips, lengths, 2, &params) == TRANSCRIBE_OK);

@@ -6,3 +6,8 @@ Weights: https://huggingface.co/d-s-b/cohere-transcribe-ctc-spec
 The author states in the public release post that the code, plugin and
 weights are licensed under Apache-2.0. The local GGUF conversion quantizes the linear
 layers to Q8_0. The optional weights are distributed separately.
+
+Optional Cohere Transcribe Nano English CTC draft head
+Trained for this fork from the 2B head above, with Nano encoder output, on LibriSpeech
+train-clean-100 (CC BY 4.0, https://www.openslr.org/12). Distributed at
+https://huggingface.co/paysan/cohere-transcribe-2.0-vulkan-gguf under Apache-2.0.

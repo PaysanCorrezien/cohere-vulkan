@@ -17,8 +17,10 @@ weights are byte-identical (`model.safetensors` sha256 `4b59b6ce...` nano,
 Both variants return text tokens by default through `transcribe_get_token`
 and `transcribe_batch_get_token`. Each row includes the vocabulary ID,
 decoded fragment, segment index and conditional probability `p`. Prompt,
-control and EOS tokens are excluded. Token times are zero even when word
-alignment is enabled. A UTF-8 character split across byte tokens appears
+control and EOS tokens are excluded. With word timestamps, each token has
+its word's index and times, and each word has its token span
+(`first_token`, `n_tokens`); if the aligner split the text into a different
+number of words, `word_index` is -1. Otherwise token times are zero. A UTF-8 character split across byte tokens appears
 on its final byte's row.
 
 The decoder gathers the greedy maximum from a max-shifted softmax and

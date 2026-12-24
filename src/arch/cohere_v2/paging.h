@@ -11,10 +11,12 @@
 #include "transcribe-path.h"
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <condition_variable>
 #include <cstring>
 #include <fstream>
+#include <future>
 #include <mutex>
 #include <thread>
 
@@ -22,19 +24,20 @@ namespace transcribe::cohere_v2 {
 
 struct EncoderPages {
     // The two slots are shared by all sessions of this model.
-    std::mutex            mutex;
-    std::ifstream         file;
-    int                   resident    = 0;
-    size_t                group_limit = 4;
-    bool                  promote     = false;
-    std::vector<size_t>   page_sizes;
-    std::vector<size_t>   offsets;
-    std::vector<uint8_t>  staging;
-    ggml_context *        ctx    = nullptr;
-    ggml_backend_buffer_t buffer = nullptr;
-    ggml_tensor *         slots[2]{};
-    ggml_backend_buffer_t slot_buffers[2]{};
-    void *                mapped[2]{};
+    std::mutex                   mutex;
+    // One thread copies from the OS file cache slower than the GPU consumes.
+    std::array<std::ifstream, 4> files;
+    int                          resident    = 0;
+    size_t                       group_limit = 4;
+    bool                         promote     = false;
+    std::vector<size_t>          page_sizes;
+    std::vector<size_t>          offsets;
+    std::vector<uint8_t>         staging;
+    ggml_context *               ctx    = nullptr;
+    ggml_backend_buffer_t        buffer = nullptr;
+    ggml_tensor *                slots[2]{};
+    ggml_backend_buffer_t        slot_buffers[2]{};
+    void *                       mapped[2]{};
 
     // The pieces share the same weight leaves.
     size_t graph_capacity(const HParams & hp) const {
@@ -52,9 +55,12 @@ struct EncoderPages {
     }
 
     transcribe_status load(CohereV2Model & m, const std::string & path, gguf_context * gguf) {
-        file.open(path_from_utf8(path), std::ios::binary | std::ios::ate);
+        for (auto & in : files) {
+            in.open(path_from_utf8(path), std::ios::binary | std::ios::ate);
+        }
+        auto &     file   = files[0];
         const auto length = file.tellg();
-        if (!file || length < 0) {
+        if (!files.back() || length < 0) {
             log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "cohere_v2: cannot open encoder weight file %s", path.c_str());
             return TRANSCRIBE_ERR_GGUF;
         }
@@ -172,10 +178,25 @@ struct EncoderPages {
 
     bool fetch(size_t i) {
         // The scheduler has synchronized the slot's previous reader.
-        void * dst = mapped[i % 2];
-        file.clear();
-        file.seekg(offsets[i]);
-        if (!file.read(static_cast<char *>(dst ? dst : staging.data()), page_sizes[i])) {
+        void *       dst   = mapped[i % 2];
+        char *       out   = static_cast<char *>(dst ? dst : staging.data());
+        const size_t share = page_sizes[i] / files.size() + 1;
+        const auto   read  = [&](size_t part) {
+            const size_t begin = std::min(part * share, page_sizes[i]);
+            auto &       in    = files[part];
+            in.clear();
+            in.seekg(offsets[i] + begin);
+            return bool(in.read(out + begin, std::min(share, page_sizes[i] - begin)));
+        };
+        std::array<std::future<bool>, std::tuple_size_v<decltype(files)> - 1> others;
+        for (size_t part = 0; part < others.size(); ++part) {
+            others[part] = std::async(std::launch::async, read, part + 1);
+        }
+        bool ok = read(0);
+        for (auto & other : others) {
+            ok &= other.get();
+        }
+        if (!ok) {
             log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "cohere_v2: failed to read encoder block %zu at byte %zu", resident + i,
                     offsets[i]);
             return false;
