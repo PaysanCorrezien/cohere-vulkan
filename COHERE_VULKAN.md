@@ -113,6 +113,7 @@ test-clean and test-other (5,559 clips) unless stated.
 | Change | Result |
 |---|---|
 | Nano encoder in 3 bits | -62 MiB, but 4.6% more errors on clean and 4.3% on other |
+| Nano encoder in 3 bits, weights corrected for rounding error (GPTQ) | -60 MiB GPU and a 268 MB file instead of 335, for -2 errors on clean and +28 on other |
 | Calibrated 3-bit weights | 2B: 10 MiB and noise. Nano: 32 MiB for +9 / +42 errors |
 | Skipping encoder blocks | at most 7% faster for 6 to 14% more errors |
 | Merging similar encoder frames | at best 7% faster for 47 or more extra errors on 200 clips |
