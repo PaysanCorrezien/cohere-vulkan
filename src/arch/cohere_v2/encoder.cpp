@@ -305,6 +305,15 @@ EncoderGraph build_encoder_graph(ggml_context * ctx, const Weights & w, const HP
     }
     x = joined;
     x = bd.linear(x, w.pre_encode.out_w, w.pre_encode.out_b);  // [d, T_full]
+    if (cfg.meeting) {
+        eg.activity = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, 1, t_full);
+        ggml_set_input(eg.activity);
+        ggml_tensor * conditioned = ggml_mul(ctx, x, eg.activity);
+        conditioned               = ggml_add(ctx, ggml_mul_mat(ctx, cfg.meeting->w1, conditioned), cfg.meeting->b1);
+        conditioned               = ggml_silu(ctx, conditioned);
+        conditioned               = ggml_add(ctx, ggml_mul_mat(ctx, cfg.meeting->w2, conditioned), cfg.meeting->b2);
+        x                         = ggml_add(ctx, x, conditioned);
+    }
     if (bd.keep(DumpLevel::Light)) {
         bd.dump(x, "enc.pre_encode.out");
     }
@@ -391,6 +400,13 @@ EncoderGraph build_encoder_graph(ggml_context * ctx, const Weights & w, const HP
                 q = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, b.attn_q_w, h), hd, nh, T);
                 k = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, b.attn_k_w, h), hd, nh, T);
                 v = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, b.attn_v_w, h), hd, nh, T);
+            }
+            if (cfg.meeting && (il % 2 == 1)) {
+                const auto &  rank = cfg.meeting->encoder[il];
+                ggml_tensor * qr   = ggml_mul_mat(ctx, rank.q.up, ggml_mul_mat(ctx, rank.q.down, h));
+                ggml_tensor * vr   = ggml_mul_mat(ctx, rank.v.up, ggml_mul_mat(ctx, rank.v.down, h));
+                q                  = ggml_add(ctx, q, ggml_reshape_3d(ctx, qr, hd, nh, T));
+                v                  = ggml_add(ctx, v, ggml_reshape_3d(ctx, vr, hd, nh, T));
             }
             if (cfg.rope_ext) {
                 // ggml's f32 theta, ~1e-5 rad from the double-evaluated tables

@@ -62,6 +62,7 @@ add_library(transcribe
     arch/cohere_v2/text.cpp
     arch/cohere_v2/align.cpp
     arch/cohere_v2/adapter.cpp
+    arch/cohere_v2/meeting_adapter.cpp
     arch/canary/model.cpp
     arch/canary/capabilities.cpp
     arch/canary/weights.cpp
@@ -207,6 +208,10 @@ endif()
 
 if(TRANSCRIBE_ENABLE_VALIDATION_HOOKS)
     target_compile_definitions(transcribe PRIVATE TRANSCRIBE_ENABLE_VALIDATION_HOOKS)
+endif()
+
+if(TRANSCRIBE_COHERE_WORD_ALTERNATIVES)
+    target_compile_definitions(transcribe PUBLIC TRANSCRIBE_COHERE_WORD_ALTERNATIVES)
 endif()
 
 # Static posture: tell transcribe.h to drop the Windows __declspec(dllimport/

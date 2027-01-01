@@ -15,6 +15,7 @@
 #include "ggml.h"
 #include "gguf.h"
 #include "longform.h"
+#include "meeting_adapter.h"
 #include "paging.h"
 #include "text.h"
 #include "transcribe-arch.h"
@@ -707,14 +708,15 @@ bool load_draft(CohereV2Model & model, const char * path) {
 }
 
 struct RunConfig {
-    bool                      draft       = false;
-    bool                      token_probs = true;
-    std::vector<int32_t>      prompt;
-    std::string               language;  // a code, or "auto"
-    transcribe_timestamp_kind ts_kind = TRANSCRIBE_TIMESTAMPS_WORD;
-    DumpLevel                 dump    = DumpLevel::None;
-    int                       cap     = 0;  // total sequence cap (prompt included)
-    ggml_type                 kv_type = GGML_TYPE_F32;
+    const transcribe_cohere_v2_meeting_run_ext * meeting     = nullptr;
+    bool                                         draft       = false;
+    bool                                         token_probs = true;
+    std::vector<int32_t>                         prompt;
+    std::string                                  language;  // a code, or "auto"
+    transcribe_timestamp_kind                    ts_kind = TRANSCRIBE_TIMESTAMPS_WORD;
+    DumpLevel                                    dump    = DumpLevel::None;
+    int                                          cap     = 0;  // total sequence cap (prompt included)
+    ggml_type                                    kv_type = GGML_TYPE_F32;
 
     bool want_words() const { return ts_kind == TRANSCRIBE_TIMESTAMPS_WORD; }
 };
@@ -740,10 +742,15 @@ DumpLevel resolve_dump_level() {
 }
 
 bool accepts_ext_kind(const transcribe_model *, transcribe_ext_slot slot, uint32_t kind) {
-    return slot == TRANSCRIBE_EXT_SLOT_RUN && kind == TRANSCRIBE_EXT_KIND_COHERE_V2_RUN;
+    return slot == TRANSCRIBE_EXT_SLOT_RUN &&
+           (kind == TRANSCRIBE_EXT_KIND_COHERE_V2_RUN || kind == TRANSCRIBE_EXT_KIND_COHERE_V2_MEETING_RUN);
 }
 
 transcribe_status run_validate(const transcribe_session *, const transcribe_run_params * params) {
+    if (params && params->family && params->family->kind == TRANSCRIBE_EXT_KIND_COHERE_V2_MEETING_RUN) {
+        return transcribe_ext_check(params->family, TRANSCRIBE_EXT_KIND_COHERE_V2_MEETING_RUN,
+                                    sizeof(transcribe_cohere_v2_meeting_run_ext));
+    }
     return transcribe_ext_check(params ? params->family : nullptr, TRANSCRIBE_EXT_KIND_COHERE_V2_RUN,
                                 sizeof(transcribe_cohere_v2_run_ext));
 }
@@ -759,7 +766,7 @@ transcribe_status make_run_config(CohereV2Session *             s,
     if (const auto st = run_validate(s, params); st != TRANSCRIBE_OK) {
         return st;
     }
-    if (params && params->family) {
+    if (params && params->family && params->family->kind == TRANSCRIBE_EXT_KIND_COHERE_V2_RUN) {
         rc.token_probs = !reinterpret_cast<const transcribe_cohere_v2_run_ext *>(params->family)->disable_token_probs;
     }
 
@@ -1037,15 +1044,16 @@ struct MelLookahead {
 };
 
 struct EncodeOptions {
-    MelLookahead * ahead         = nullptr;
-    bool           draft         = false;
-    GroupPiece *   group         = nullptr;
-    bool           heads         = false;
-    DumpLevel      dump          = DumpLevel::None;
-    bool           long_form     = false;
+    const transcribe_cohere_v2_meeting_run_ext * meeting       = nullptr;
+    MelLookahead *                               ahead         = nullptr;
+    bool                                         draft         = false;
+    GroupPiece *                                 group         = nullptr;
+    bool                                         heads         = false;
+    DumpLevel                                    dump          = DumpLevel::None;
+    bool                                         long_form     = false;
     // Batch parity dumps: "" = single path (dec.enc_out, wbh.logits),
     // ".b<i>" = batched utterance i; nullptr = none.
-    const char *   parity_suffix = nullptr;
+    const char *                                 parity_suffix = nullptr;
 };
 
 transcribe_status encode_piece(CohereV2Session *     s,
@@ -1144,6 +1152,7 @@ transcribe_status encode_piece(CohereV2Session *     s,
         cfg.first_paged = m->pages->resident;
     }
     cfg.group        = opt.group != nullptr;
+    cfg.meeting      = opt.meeting ? opt.meeting->adapter : nullptr;
     cfg.n_mel_frames = T_mel;
     cfg.n_mel_valid  = out.n_mel_valid;
     if (opt.heads) {
@@ -1210,6 +1219,19 @@ transcribe_status encode_piece(CohereV2Session *     s,
                     opt.ahead->start(m);
                 }
                 fill_encoder_inputs(eg, hp, dump_rope ? &cos_tab : nullptr, dump_rope ? &sin_tab : nullptr);
+                if (opt.meeting) {
+                    std::vector<float> pooled(static_cast<size_t>(eg.T_full), 0.0f);
+                    for (size_t t = 0; t < pooled.size(); ++t) {
+                        for (size_t j = 0; j < 8; ++j) {
+                            const size_t padded = t * 8 + j;
+                            if (padded >= 4 && padded - 4 < opt.meeting->n_activity) {
+                                const auto v = opt.meeting->activity[padded - 4];
+                                pooled[t] += ggml_fp16_to_fp32(ggml_fp32_to_fp16(v)) / 8.0f;
+                            }
+                        }
+                    }
+                    ggml_backend_tensor_set(eg.activity, pooled.data(), 0, pooled.size() * sizeof(float));
+                }
             },
             "encoder", &pending);
         st != TRANSCRIBE_OK) {
@@ -1320,12 +1342,13 @@ struct StepReadback {
 };
 
 struct DecodeRequest {
-    bool                         token_probs = true;
-    const std::vector<int32_t> * prompt      = nullptr;
-    int                          cap         = 0;
-    ggml_type                    kv_type     = GGML_TYPE_F32;
-    DumpLevel                    dump        = DumpLevel::None;  // single stream only
-    bool                         long_form   = false;
+    const transcribe_cohere_v2_meeting_adapter * meeting     = nullptr;
+    bool                                         token_probs = true;
+    const std::vector<int32_t> *                 prompt      = nullptr;
+    int                                          cap         = 0;
+    ggml_type                                    kv_type     = GGML_TYPE_F32;
+    DumpLevel                                    dump        = DumpLevel::None;  // single stream only
+    bool                                         long_form   = false;
 };
 
 // On by default on Vulkan; TRANSCRIBE_COHERE_V2_DEC_FA=0 or TRANSCRIBE_NO_FLASH
@@ -1412,7 +1435,7 @@ transcribe_status decode_streams(CohereV2Session *                    s,
         if (const auto st = new_compute_ctx(s, 4096, 1024); st != TRANSCRIBE_OK) {
             return st;
         }
-        CrossKvGraph cg = build_cross_kv_graph(s->compute_ctx, m->weights, hp, *c);
+        CrossKvGraph cg = build_cross_kv_graph(s->compute_ctx, m->weights, hp, *c, req.meeting);
         if (const auto st = alloc_and_compute(
                 s, cg.graph,
                 [&]() {
@@ -1509,6 +1532,7 @@ transcribe_status decode_streams(CohereV2Session *                    s,
                     return st;
                 }
                 DecodeOptions opt;
+                opt.meeting     = req.meeting;
                 opt.n_tok       = rows;
                 opt.verify      = true;
                 opt.token_probs = req.token_probs;
@@ -1610,6 +1634,7 @@ transcribe_status decode_streams(CohereV2Session *                    s,
         std::vector<float>   logprobs(req.token_probs ? B : 0);
         {
             DecodeOptions opt;
+            opt.meeting       = req.meeting;
             opt.n_tok         = P;
             opt.token_probs   = req.token_probs;
             opt.force_vec_dot = force_for(P, B);
@@ -1690,6 +1715,7 @@ transcribe_status decode_streams(CohereV2Session *                    s,
         }
         const int     nb = static_cast<int>(act.size());
         DecodeOptions opt;
+        opt.meeting       = req.meeting;
         opt.n_tok         = 1;
         opt.token_probs   = req.token_probs;
         opt.force_vec_dot = force_for(1, nb);
@@ -1837,7 +1863,8 @@ transcribe_status decode_streams(CohereV2Session *                    s,
                 DecStream{ streams[0].cache, 0 }
             };
             DecodeOptions opt;
-            opt.n_tok = static_cast<int>(seq.size());
+            opt.meeting = req.meeting;
+            opt.n_tok   = static_cast<int>(seq.size());
             if (new_compute_ctx(s, 65536, 16384) == TRANSCRIBE_OK) {
                 DecodeGraph dg = build_decode_graph(s->compute_ctx, m->weights, hp, one, opt);
                 if (alloc_and_compute(
@@ -2170,6 +2197,7 @@ transcribe_status transcribe_one(CohereV2Session * s,
             eo.ahead   = &ahead;
         }
 #endif
+        eo.meeting           = rc.meeting;
         eo.draft             = rc.draft;
         eo.heads             = rc.want_words() || (m->caps.max_timestamp_kind == TRANSCRIBE_TIMESTAMPS_WORD &&
                                                    dump >= (long_form ? DumpLevel::Decoder : DumpLevel::Light));
@@ -2232,6 +2260,7 @@ transcribe_status transcribe_one(CohereV2Session * s,
         const int64_t          t_dec0 = ggml_time_us();
         std::vector<StreamOut> outs;
         DecodeRequest          dr;
+        dr.meeting     = rc.meeting ? rc.meeting->adapter : nullptr;
         dr.token_probs = rc.token_probs;
         dr.prompt      = &rc.prompt;
         dr.cap         = rc.cap;
@@ -2240,7 +2269,8 @@ transcribe_status transcribe_one(CohereV2Session * s,
         dr.long_form   = long_form;
         st             = decode_streams(s, m, { &enc }, dr, outs);
         if (!outs.empty()) {
-            if (allow_dumps && !long_form && st == TRANSCRIBE_OK && rc.token_probs) {
+#ifdef TRANSCRIBE_COHERE_WORD_ALTERNATIVES
+            if (allow_dumps && !long_form && !rc.meeting && st == TRANSCRIBE_OK && rc.token_probs) {
                 s->review_ids = rc.prompt;
                 for (auto id : outs[0].generated) {
                     if (!m->text.is_special(id)) {
@@ -2250,6 +2280,7 @@ transcribe_status transcribe_one(CohereV2Session * s,
                 }
                 s->review_valid = static_cast<int>(s->review_ids.size()) - 1;
             }
+#endif
             decode_piece(m->text, outs[0], pr);
             pr.truncated = outs[0].truncated;
         }
@@ -2312,12 +2343,40 @@ transcribe_status run(transcribe_session *          session,
         return TRANSCRIBE_ERR_ABORTED;
     }
     std::lock_guard<std::mutex> lock(m->compute_mutex);
+#ifdef TRANSCRIBE_COHERE_WORD_ALTERNATIVES
     s->review_positions.clear();
     s->review_ids.clear();
+#endif
     transcribe::debug::init();
     RunConfig rc;
     if (const auto st = make_run_config(s, m, params, rc); st != TRANSCRIBE_OK) {
         return st;
+    }
+    if (params && params->family && params->family->kind == TRANSCRIBE_EXT_KIND_COHERE_V2_MEETING_RUN) {
+        if (transcribe_ext_check(params->family, TRANSCRIBE_EXT_KIND_COHERE_V2_MEETING_RUN,
+                                 sizeof(transcribe_cohere_v2_meeting_run_ext)) != TRANSCRIBE_OK) {
+            return TRANSCRIBE_ERR_INVALID_ARG;
+        }
+        auto * ext = reinterpret_cast<const transcribe_cohere_v2_meeting_run_ext *>(params->family);
+        if (!ext->adapter || ext->adapter->model != m || !ext->activity || m->pages ||
+            m->hparams.fe_sample_rate != 16000 || ext->n_activity != static_cast<size_t>(n_samples / 160)) {
+            return TRANSCRIBE_ERR_INVALID_ARG;
+        }
+        for (size_t i = 0; i < ext->n_activity; ++i) {
+            if (!std::isfinite(ext->activity[i]) || ext->activity[i] < 0 || ext->activity[i] > 1) {
+                return TRANSCRIBE_ERR_INVALID_ARG;
+            }
+        }
+        ChunkerParams cp;
+        cp.sample_rate      = m->hparams.fe_sample_rate;
+        cp.max_audio_clip_s = m->hparams.chunk_max_audio_clip_s;
+        cp.overlap_s        = m->hparams.chunk_overlap_s;
+        cp.energy_window    = m->hparams.chunk_energy_window;
+        if (!fits_single_pass(static_cast<size_t>(n_samples), cp)) {
+            return TRANSCRIBE_ERR_INVALID_ARG;
+        }
+        rc.meeting = ext;
+        rc.draft   = false;
     }
     s->clear_result();
     return transcribe_one(s, m, pcm, static_cast<size_t>(n_samples), rc, /*allow_dumps=*/true);
@@ -2344,9 +2403,14 @@ transcribe_status run_batch(transcribe_session *          session,
     if (m == nullptr || m->plan.scheduler_list.empty() || !m->mel.has_value()) {
         return TRANSCRIBE_ERR_INVALID_ARG;
     }
+    if (params && params->family && params->family->kind == TRANSCRIBE_EXT_KIND_COHERE_V2_MEETING_RUN) {
+        return TRANSCRIBE_ERR_INVALID_ARG;
+    }
     std::lock_guard<std::mutex> lock(m->compute_mutex);
+#ifdef TRANSCRIBE_COHERE_WORD_ALTERNATIVES
     s->review_positions.clear();
     s->review_ids.clear();
+#endif
     transcribe::debug::init();
     RunConfig rc;
     if (const auto st = make_run_config(s, m, params, rc); st != TRANSCRIBE_OK) {
@@ -2521,6 +2585,7 @@ transcribe_status run_batch(transcribe_session *          session,
     return TRANSCRIBE_OK;
 }
 
+#ifdef TRANSCRIBE_COHERE_WORD_ALTERNATIVES
 struct Review {
     CohereV2Session *  s;
     CohereV2Model *    m;
@@ -2695,6 +2760,7 @@ struct Review {
         return emitted;
     }
 };
+#endif
 
 }  // namespace
 
@@ -2716,6 +2782,7 @@ extern const Arch arch = {
 
 }  // namespace transcribe::cohere_v2
 
+#ifdef TRANSCRIBE_COHERE_WORD_ALTERNATIVES
 extern "C" int transcribe_cohere_top_k(transcribe_session *       session,
                                        int                        token,
                                        transcribe_cohere_choice * out,
@@ -2761,3 +2828,4 @@ extern "C" int transcribe_cohere_score_word(transcribe_session *   session,
 } catch (...) {
     return -1;
 }
+#endif

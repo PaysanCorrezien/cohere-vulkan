@@ -15,6 +15,7 @@
 #pragma once
 
 #include "cohere_v2.h"
+#include "meeting_adapter.h"
 
 #include <string>
 #include <utility>
@@ -33,7 +34,11 @@ struct CrossKvGraph {
     ggml_tensor * enc_in = nullptr;  // [D, T]
 };
 
-CrossKvGraph build_cross_kv_graph(ggml_context * ctx, const Weights & w, const HParams & hp, KvCache & cache);
+CrossKvGraph build_cross_kv_graph(ggml_context *                               ctx,
+                                  const Weights &                              w,
+                                  const HParams &                              hp,
+                                  KvCache &                                    cache,
+                                  const transcribe_cohere_v2_meeting_adapter * meeting);
 
 struct DecStream {
     KvCache * cache  = nullptr;
@@ -41,6 +46,7 @@ struct DecStream {
 };
 
 struct DecodeOptions {
+    const transcribe_cohere_v2_meeting_adapter * meeting = nullptr;
     int  n_tok         = 1;  // new tokens per stream (all streams share n_past when n_tok > 1)
     // Feed every projection a padded-stride (non-contiguous) view of its
     // activations, which makes ggml-cpu skip llamafile sgemm and take its
