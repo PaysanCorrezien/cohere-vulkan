@@ -154,6 +154,8 @@ System BLAS is optional and off by default (`-DTRANSCRIBE_USE_SYSTEM_BLAS=ON` wi
 
 tinyBLAS (Justine Tunney's `llamafile_sgemm` kernels) is on by default.
 
+On-demand alternative word scoring for `cohere_v2` (`transcribe_cohere_top_k`, `transcribe_cohere_score_word`) is off by default; most applications do not need it. Enable it with `-DTRANSCRIBE_COHERE_WORD_ALTERNATIVES=ON`.
+
 To build the quantization tool:
 
 ```bash

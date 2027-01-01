@@ -127,6 +127,7 @@ option(TRANSCRIBE_CUDA           "Enable CUDA backend"      OFF)  # opt-in; Linu
 option(TRANSCRIBE_HIP            "Enable HIP/ROCm backend"  OFF)  # opt-in; Linux + ROCm 6.1+
 option(TRANSCRIBE_SANITIZE       "Enable ASan + UBSan"      OFF)
 option(TRANSCRIBE_LTO            "Enable LTO in Release"    OFF)
+option(TRANSCRIBE_COHERE_WORD_ALTERNATIVES "Build on-demand alternative word scoring for cohere_v2" OFF)
 
 # Library link mode and wheel-hygiene switches.
 #

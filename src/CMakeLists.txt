@@ -210,6 +210,10 @@ if(TRANSCRIBE_ENABLE_VALIDATION_HOOKS)
     target_compile_definitions(transcribe PRIVATE TRANSCRIBE_ENABLE_VALIDATION_HOOKS)
 endif()
 
+if(TRANSCRIBE_COHERE_WORD_ALTERNATIVES)
+    target_compile_definitions(transcribe PUBLIC TRANSCRIBE_COHERE_WORD_ALTERNATIVES)
+endif()
+
 # Static posture: tell transcribe.h to drop the Windows __declspec(dllimport/
 # export) decoration. PUBLIC so it reaches both this archive's own TUs and any
 # CMake consumer linking `transcribe` (C++ tests/examples) — without it a static
