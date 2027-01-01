@@ -19,4 +19,30 @@ static inline void transcribe_cohere_v2_run_ext_init(struct transcribe_cohere_v2
     }
 }
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define TRANSCRIBE_EXT_KIND_COHERE_V2_MEETING_RUN 0x4E524D43u
+
+struct transcribe_cohere_v2_meeting_adapter;
+
+struct transcribe_cohere_v2_meeting_run_ext {
+    struct transcribe_ext                               ext;
+    const struct transcribe_cohere_v2_meeting_adapter * adapter;
+    const float *                                       activity;
+    size_t                                              n_activity;
+};
+
+TRANSCRIBE_API void transcribe_cohere_v2_meeting_run_ext_init(struct transcribe_cohere_v2_meeting_run_ext * ext);
+TRANSCRIBE_API transcribe_status
+transcribe_cohere_v2_meeting_adapter_load(const struct transcribe_model *                model,
+                                          const char *                                   path,
+                                          struct transcribe_cohere_v2_meeting_adapter ** out);
+TRANSCRIBE_API void transcribe_cohere_v2_meeting_adapter_free(struct transcribe_cohere_v2_meeting_adapter * adapter);
+
+#ifdef __cplusplus
+}
+#endif
+
 #endif
