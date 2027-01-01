@@ -688,7 +688,7 @@ bool load_draft(CohereV2Model & model, const char * path) {
         return false;
     }
     std::unique_ptr<ggml_backend_buffer, decltype(&safe_buffer_free)> owner(buffer, safe_buffer_free);
-    std::ifstream                                                     input(path, std::ios::binary);
+    std::ifstream                                                     input(path_from_utf8(path), std::ios::binary);
     std::vector<char>                                                 chunk(1024 * 1024);
     for (int i = 0; i < 35; ++i) {
         auto * tensor = ggml_get_tensor(meta, gguf_get_tensor_name(file.get(), i));
