@@ -17,6 +17,7 @@
 #include "ggml.h"
 #include "gguf.h"
 #include "transcribe-log.h"
+#include "transcribe-path.h"
 #include "weights.h"
 
 #include <algorithm>
@@ -64,7 +65,7 @@ std::string json_field(const std::string & json, size_t from, const char * key) 
 }
 
 bool read_adapter(const char * path, std::vector<float> & data, bool & upper) {
-    std::ifstream f(path, std::ios::binary);
+    std::ifstream f(path_from_utf8(path), std::ios::binary);
     if (!f) {
         log_msg(TRANSCRIBE_LOG_LEVEL_ERROR, "%s: cannot open %s", kTag, path);
         return false;
@@ -200,7 +201,7 @@ bool save_merged(const std::string & base, const char * out, const std::vector<g
     }
     bool ok = true;
     {
-        std::ifstream src(base, std::ios::binary);
+        std::ifstream src(path_from_utf8(base), std::ios::binary);
         std::ofstream dst(out, std::ios::binary | std::ios::trunc);
         dst << src.rdbuf();
         dst.close();

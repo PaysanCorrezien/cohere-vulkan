@@ -2,6 +2,7 @@
 
 #include "transcribe-api-guard.h"
 #include "transcribe-arch.h"
+#include "transcribe-path.h"
 
 #include <algorithm>
 #include <cmath>
@@ -155,7 +156,7 @@ transcribe_status load(const transcribe_model * model, const char * path, transc
     if (!m->plan.primary) {
         return TRANSCRIBE_ERR_INVALID_ARG;
     }
-    std::ifstream f(path, std::ios::binary | std::ios::ate);
+    std::ifstream f(transcribe::path_from_utf8(path), std::ios::binary | std::ios::ate);
     if (!f) {
         return TRANSCRIBE_ERR_FILE_NOT_FOUND;
     }
