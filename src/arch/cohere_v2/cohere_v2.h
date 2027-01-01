@@ -122,6 +122,10 @@ struct CohereV2Session final : public transcribe_session {
     // Decoder caches, reused across runs / chunks (index = batch stream).
     std::vector<std::unique_ptr<KvCache>> caches;
 
+    std::vector<int32_t> review_ids;
+    std::vector<int>     review_positions;
+    int                  review_valid = 0;
+
     CohereV2Session() = default;
     ~CohereV2Session() override;
 };

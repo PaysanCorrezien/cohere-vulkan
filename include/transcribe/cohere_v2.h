@@ -19,4 +19,32 @@ static inline void transcribe_cohere_v2_run_ext_init(struct transcribe_cohere_v2
     }
 }
 
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+struct transcribe_cohere_choice {
+    int          id;
+    const char * text;
+    float        log_probability;
+};
+
+TRANSCRIBE_API int transcribe_cohere_top_k(struct transcribe_session *       session,
+                                           int                               token,
+                                           struct transcribe_cohere_choice * out,
+                                           int                               k);
+
+typedef void (*transcribe_cohere_emit)(void *, int, const char *, float);
+
+TRANSCRIBE_API int transcribe_cohere_score_word(struct transcribe_session * session,
+                                                int                         word,
+                                                const char * const *        candidates,
+                                                int                         count,
+                                                transcribe_cohere_emit      emit,
+                                                void *                      context);
+
+#ifdef __cplusplus
+}
+#endif
+
 #endif

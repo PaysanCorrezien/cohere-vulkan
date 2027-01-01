@@ -43,6 +43,7 @@
 #include <future>
 #include <initializer_list>
 #include <memory>
+#include <numeric>
 #include <string>
 #include <type_traits>
 #include <utility>
@@ -2239,6 +2240,16 @@ transcribe_status transcribe_one(CohereV2Session * s,
         dr.long_form   = long_form;
         st             = decode_streams(s, m, { &enc }, dr, outs);
         if (!outs.empty()) {
+            if (allow_dumps && !long_form && st == TRANSCRIBE_OK && rc.token_probs) {
+                s->review_ids = rc.prompt;
+                for (auto id : outs[0].generated) {
+                    if (!m->text.is_special(id)) {
+                        s->review_positions.push_back(static_cast<int>(s->review_ids.size()));
+                    }
+                    s->review_ids.push_back(id);
+                }
+                s->review_valid = static_cast<int>(s->review_ids.size()) - 1;
+            }
             decode_piece(m->text, outs[0], pr);
             pr.truncated = outs[0].truncated;
         }
@@ -2301,6 +2312,8 @@ transcribe_status run(transcribe_session *          session,
         return TRANSCRIBE_ERR_ABORTED;
     }
     std::lock_guard<std::mutex> lock(m->compute_mutex);
+    s->review_positions.clear();
+    s->review_ids.clear();
     transcribe::debug::init();
     RunConfig rc;
     if (const auto st = make_run_config(s, m, params, rc); st != TRANSCRIBE_OK) {
@@ -2332,6 +2345,8 @@ transcribe_status run_batch(transcribe_session *          session,
         return TRANSCRIBE_ERR_INVALID_ARG;
     }
     std::lock_guard<std::mutex> lock(m->compute_mutex);
+    s->review_positions.clear();
+    s->review_ids.clear();
     transcribe::debug::init();
     RunConfig rc;
     if (const auto st = make_run_config(s, m, params, rc); st != TRANSCRIBE_OK) {
@@ -2506,6 +2521,181 @@ transcribe_status run_batch(transcribe_session *          session,
     return TRANSCRIBE_OK;
 }
 
+struct Review {
+    CohereV2Session *  s;
+    CohereV2Model *    m;
+    std::vector<float> logits;
+
+    ~Review() { s->release_scratch(); }
+
+    bool step(int pos, int id) {
+        if (s->poll_abort() || pos < 0 || pos >= s->caches.front()->n_ctx ||
+            new_compute_ctx(s, 65536, 16384) != TRANSCRIBE_OK) {
+            return false;
+        }
+        std::vector<DecStream> streams{
+            { s->caches.front().get(), pos }
+        };
+        DecodeOptions opt;
+        auto          graph = build_decode_graph(s->compute_ctx, m->weights, m->hparams, streams, opt);
+        if (alloc_and_compute(
+                s, graph.graph, [&] { fill_decode_inputs(graph, m->hparams, streams, 1, { id }); }, "review") !=
+            TRANSCRIBE_OK) {
+            return false;
+        }
+        logits.resize(graph.logits->ne[0]);
+        ggml_backend_tensor_get(graph.logits, logits.data(), 0, logits.size() * sizeof(float));
+        float  peak = *std::max_element(logits.begin(), logits.end());
+        double sum  = 0;
+        for (auto v : logits) {
+            sum += std::exp(double(v - peak));
+        }
+        const float norm = peak + std::log(sum);
+        for (auto & v : logits) {
+            v -= norm;
+        }
+        return std::isfinite(norm) && !s->poll_abort();
+    }
+
+    bool prefix(int pos) {
+        if (pos < 1 || s->caches.empty() || !s->caches.front() || ensure_sched(s, m) != TRANSCRIBE_OK) {
+            return false;
+        }
+        int start = std::min(pos - 1, s->review_valid);
+        for (int i = start; i < pos; ++i) {
+            s->review_valid = i;
+            if (!step(i, s->review_ids[i])) {
+                return false;
+            }
+            s->review_valid = i + 1;
+        }
+        return true;
+    }
+
+    std::vector<int> best(int k) const {
+        std::vector<int> ids(logits.size());
+        std::iota(ids.begin(), ids.end(), 0);
+        k = std::min(k, int(ids.size()));
+        std::partial_sort(ids.begin(), ids.begin() + k, ids.end(), [&](int a, int b) { return logits[a] > logits[b]; });
+        ids.resize(k);
+        return ids;
+    }
+
+    bool boundary(int id) const { return m->text.token(id).compare(0, 3, "\xE2\x96\x81") == 0; }
+
+    int score(int word, const char * const * candidates, int count, transcribe_cohere_emit emit, void * context) {
+        const auto & w     = s->words[word];
+        int          first = w.first_token, n = w.n_tokens;
+        if (first < 0 || n < 1 || n > 6 || first + n > int(s->review_positions.size())) {
+            return 0;
+        }
+        int pos = s->review_positions[first];
+        if (s->review_positions[first + n - 1] != pos + n - 1 || !boundary(s->review_ids[pos])) {
+            return 0;
+        }
+        const auto chosen   = s->review_ids.begin() + pos;
+        const auto original = m->text.decode(&*chosen, n);
+        if (original != w.text) {
+            return 0;
+        }
+        auto punctuation = [&](int id) {
+            const auto & piece = m->text.token(id);
+            return !piece.empty() && piece.find_first_not_of(".,!?;:") == std::string::npos;
+        };
+        while (n > 1 && punctuation(chosen[n - 1])) {
+            --n;
+        }
+        int split = 0;
+        if (!count) {
+            for (int i = 1; i < n; ++i) {
+                if (s->tokens[first + i].p < s->tokens[first + split].p) {
+                    split = i;
+                }
+            }
+            if (s->tokens[first + split].p >= 0.85f) {
+                return 0;
+            }
+        }
+        pos += split;
+        if (!prefix(pos)) {
+            return -1;
+        }
+        const auto root     = logits;
+        const auto branches = count ? std::vector<int>{} : best(10);
+        float      baseline = 0;
+        for (int i = split; i < n; ++i) {
+            if (i > split && !step(pos + i - split - 1, chosen[i - 1])) {
+                return -1;
+            }
+            baseline += logits[chosen[i]];
+        }
+        int attempts = 0, emitted = 0;
+        for (int j = 0; j < (count ? count : int(branches.size())); ++j) {
+            if (s->poll_abort()) {
+                return -1;
+            }
+            std::vector<int32_t> ids(chosen, chosen + split);
+            if (count) {
+                if (!candidates[j] || std::strlen(candidates[j]) > 128) {
+                    continue;
+                }
+                ids = m->text.encode(candidates[j]);
+                if (ids.empty() || ids.size() > 6 || m->text.decode(ids.data(), ids.size()) != candidates[j] ||
+                    std::any_of(ids.begin(), ids.end(), [&](int id) { return m->text.is_special(id); })) {
+                    continue;
+                }
+                while (ids.size() > 1 && punctuation(ids.back())) {
+                    ids.pop_back();
+                }
+            } else {
+                int id = branches[j];
+                if (root[id] - baseline < -8.0f) {
+                    break;
+                }
+                if (id == chosen[split] || punctuation(id) || m->text.is_special(id) || boundary(id) != (split == 0)) {
+                    continue;
+                }
+                if (++attempts > 4) {
+                    break;
+                }
+                ids.push_back(id);
+            }
+            float score    = root[ids[split]];
+            bool  complete = count != 0;
+            for (int i = split + 1; i <= 6; ++i) {
+                if (count && i == int(ids.size())) {
+                    break;
+                }
+                if (!step(pos + i - split - 1, ids[i - 1])) {
+                    return -1;
+                }
+                if (!count) {
+                    int next = int(std::max_element(logits.begin(), logits.end()) - logits.begin());
+                    if (next == m->hparams.eos_id || boundary(next) || punctuation(next)) {
+                        complete = true;
+                        break;
+                    }
+                    if (i == 6 || m->text.is_special(next)) {
+                        break;
+                    }
+                    ids.push_back(next);
+                }
+                score += logits[ids[i]];
+            }
+            auto text = m->text.decode(ids.data(), ids.size());
+            if (count) {
+                text = candidates[j];
+            }
+            if (complete && !text.empty() && (count || (text != original && score - baseline >= -8.0f)) &&
+                std::isfinite(score - baseline)) {
+                emit(context, j, text.c_str(), score - baseline);
+                ++emitted;
+            }
+        }
+        return emitted;
+    }
+};
+
 }  // namespace
 
 extern const Arch arch = {
@@ -2525,3 +2715,49 @@ extern const Arch arch = {
 };
 
 }  // namespace transcribe::cohere_v2
+
+extern "C" int transcribe_cohere_top_k(transcribe_session *       session,
+                                       int                        token,
+                                       transcribe_cohere_choice * out,
+                                       int                        k) try {
+    using namespace transcribe::cohere_v2;
+    if (!session || !session->model || session->model->arch != &arch || !out || k < 1 || k > 64) {
+        return -1;
+    }
+    auto                        s = static_cast<CohereV2Session *>(session);
+    auto                        m = static_cast<CohereV2Model *>(s->model);
+    std::lock_guard<std::mutex> lock(m->compute_mutex);
+    Review                      r{ s, m, {} };
+    if (token < 0 || token >= int(s->review_positions.size()) || !r.prefix(s->review_positions[token])) {
+        return -1;
+    }
+    int i = 0;
+    for (int id : r.best(k)) {
+        out[i++] = { id, m->text.token(id).c_str(), r.logits[id] };
+    }
+    return i;
+} catch (...) {
+    return -1;
+}
+
+extern "C" int transcribe_cohere_score_word(transcribe_session *   session,
+                                            int                    word,
+                                            const char * const *   candidates,
+                                            int                    count,
+                                            transcribe_cohere_emit emit,
+                                            void *                 context) try {
+    using namespace transcribe::cohere_v2;
+    if (!session || !session->model || session->model->arch != &arch || !emit || count < 0 || count > 5 ||
+        (count && !candidates)) {
+        return -1;
+    }
+    auto                        s = static_cast<CohereV2Session *>(session);
+    auto                        m = static_cast<CohereV2Model *>(s->model);
+    std::lock_guard<std::mutex> lock(m->compute_mutex);
+    if (word < 0 || word >= int(s->words.size()) || s->review_positions.size() != s->tokens.size()) {
+        return -1;
+    }
+    return Review{ s, m, {} }.score(word, candidates, count, emit, context);
+} catch (...) {
+    return -1;
+}
