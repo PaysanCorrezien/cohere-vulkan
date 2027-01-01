@@ -92,7 +92,11 @@ static ggml_tensor * value_rows(ggml_context * ctx, ggml_tensor * v, bool flash)
     return flash ? ggml_permute(ctx, v, 0, 2, 1, 3) : ggml_permute(ctx, v, 1, 2, 0, 3);
 }
 
-CrossKvGraph build_cross_kv_graph(ggml_context * ctx, const Weights & w, const HParams & hp, KvCache & cache) {
+CrossKvGraph build_cross_kv_graph(ggml_context *                               ctx,
+                                  const Weights &                              w,
+                                  const HParams &                              hp,
+                                  KvCache &                                    cache,
+                                  const transcribe_cohere_v2_meeting_adapter * meeting) {
     CrossKvGraph cg;
     cg.graph     = ggml_new_graph_custom(ctx, 1024, false);
     const int T  = cache.T;
@@ -110,7 +114,12 @@ CrossKvGraph build_cross_kv_graph(ggml_context * ctx, const Weights & w, const H
         ggml_tensor * kdst = ggml_view_3d(ctx, cache.cross_k, hd, T, H, cache.cross_k->nb[1], cache.cross_k->nb[2],
                                           static_cast<size_t>(l) * cache.cross_k->nb[3]);
         ggml_build_forward_expand(cg.graph, ggml_cpy(ctx, ggml_permute(ctx, k, 0, 2, 1, 3), kdst));
-        ggml_tensor * v = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, b.cross_v_w, cg.enc_in), hd, H, T);
+        ggml_tensor * vx = ggml_mul_mat(ctx, b.cross_v_w, cg.enc_in);
+        if (meeting) {
+            const auto & rank = meeting->decoder[l].v;
+            vx                = ggml_add(ctx, vx, ggml_mul_mat(ctx, rank.up, ggml_mul_mat(ctx, rank.down, cg.enc_in)));
+        }
+        ggml_tensor * v = ggml_reshape_3d(ctx, vx, hd, H, T);
         auto * vdst     = value_view(ctx, cache.cross_v, cache.flash, T, static_cast<size_t>(l) * cache.cross_v->nb[3]);
         ggml_build_forward_expand(cg.graph, ggml_cpy(ctx, value_rows(ctx, v, cache.flash), vdst));
     }
@@ -328,8 +337,13 @@ DecodeGraph build_decode_graph(ggml_context *                 ctx,
 
             // ---- cross-attention (M CohereAsrV2CrossAttention.forward) ----
             {
-                ggml_tensor * h = act(rms(ctx, x, b.norm_cross_w, eps));
-                ggml_tensor * q = ggml_reshape_3d(ctx, ggml_mul_mat(ctx, b.cross_q_w, h), hd, H, R);
+                ggml_tensor * h  = act(rms(ctx, x, b.norm_cross_w, eps));
+                ggml_tensor * qx = ggml_mul_mat(ctx, b.cross_q_w, h);
+                if (opt.meeting) {
+                    const auto & rank = opt.meeting->decoder[l].q;
+                    qx                = ggml_add(ctx, qx, ggml_mul_mat(ctx, rank.up, ggml_mul_mat(ctx, rank.down, h)));
+                }
+                ggml_tensor * q = ggml_reshape_3d(ctx, qx, hd, H, R);
                 q               = rms(ctx, q, b.cross_q_norm, eps);
                 std::vector<ggml_tensor *> outs;
                 outs.reserve(B);

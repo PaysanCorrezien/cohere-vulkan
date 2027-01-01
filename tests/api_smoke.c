@@ -446,6 +446,16 @@ static void test_init_macros(void) {
     CHECK(cohere.ext.kind == TRANSCRIBE_EXT_KIND_COHERE_V2_RUN);
     CHECK(!cohere.disable_token_probs);
 
+    struct transcribe_cohere_v2_meeting_run_ext target;
+    transcribe_cohere_v2_meeting_run_ext_init(&target);
+    CHECK(target.ext.size == sizeof(target));
+    CHECK(target.ext.kind == TRANSCRIBE_EXT_KIND_COHERE_V2_MEETING_RUN);
+    CHECK(target.adapter == NULL && target.activity == NULL && target.n_activity == 0);
+    struct transcribe_cohere_v2_meeting_adapter * adapter = (void *) &target;
+    CHECK(transcribe_cohere_v2_meeting_adapter_load(NULL, NULL, &adapter) == TRANSCRIBE_ERR_INVALID_ARG);
+    CHECK(adapter == NULL);
+    transcribe_cohere_v2_meeting_adapter_free(NULL);
+
     /* Whisper run extension: kind + size wired by the init function,
      * and the field defaults match the family's shipping recipe. */
     struct transcribe_whisper_run_ext wrx;
