@@ -119,7 +119,7 @@ bool read_adapter(const char * path, std::vector<float> & data, bool & upper) {
     return true;
 }
 
-// Projection order of the training pipeline (tools/personal-model/nano_adapter.py).
+// Projection order of the nano-dora-v1 adapter format.
 std::vector<ggml_tensor *> projections(Weights & w, bool upper) {
     std::vector<ggml_tensor *> out;
     const int                  n = static_cast<int>(w.blocks.size());

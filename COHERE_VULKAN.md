@@ -106,7 +106,7 @@ test-clean and test-other (5,559 clips) unless stated.
 | Encoder read from disk (option) | -780 MiB GPU 2B, -156 Nano when added | see the setups table | identical |
 | Encoder blocks read by four threads | same | encoder from disk, 5 s clip: 234 to 180 ms 2B, 90 to 62 ms Nano | identical |
 | 2B draft head, English (option) | +28 to +39 MiB GPU | 1.5x faster long, 1.35x short | 5 texts differ, same totals |
-| Nano draft head, English (option), trained for this fork | +30 to +38 MiB GPU | -31% time long, -39% short | same totals within 1 error |
+| Nano draft head, English (option) | +30 to +38 MiB GPU | -31% time long, -39% short | same totals within 1 error |
 
 ### Rejected
 
